@@ -1,61 +1,112 @@
 # KASI Compiler
 
-**Python source → inferred types → C → native executable.**
+**Write normal Python. Get a native executable.**
 
-KASI is an ahead-of-time compiler for a useful subset of Python. You write
-normal Python; KASI parses it with `ast`, infers types (no annotations
-required), emits C with native machine types for everything it can prove, and
-compiles it with Zig/Clang into a standalone executable — no Python runtime,
-no CPython ABI, no annotations.
+KASI is an ahead-of-time compiler for a practical subset of Python. You write
+ordinary Python, KASI reads it with `ast`, works out types without asking for
+annotations, emits C for the parts it can prove, and builds a standalone binary.
+The generated program does not embed Python or link against CPython.
 
-## Installation
+It is built for the kind of code where you want native speed without rewriting
+everything in C or sprinkling type hints over the whole file.
+
+- Current release: **0.3.0**
+- PyPI: <https://pypi.org/project/kasi-compiler/>
+- GitHub: <https://github.com/GT47THY/kasi-compiler>
+
+## Install
 
 ```bash
 python -m pip install kasi-compiler
 ```
 
-KASI needs a native C compiler at build time. Either install the optional Zig
-wheel, or have `cc`, `gcc`, or `clang` on `PATH`:
+KASI needs a C compiler at build time. You can either install the optional Zig
+wheel or have `cc`, `gcc`, or `clang` on `PATH`:
 
 ```bash
 python -m pip install "kasi-compiler[zig]"
 kasi compiler        # show which compiler KASI found
 ```
 
-The installed `kasi` command and `python -m kasi` are equivalent.
+The `kasi` command and `python -m kasi` are equivalent.
+
+## A quick compile
+
+Here is the usual starting point:
+
+```python
+# examples/fib.py
+def fib(n):
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+print(fib(30))
+```
+
+Compile it and run the result:
 
 ```bash
 python -m kasi compile examples/fib.py -o fib.exe --emit-c fib.c
-fib.bat        # Windows launcher (fib.sh on POSIX)
+fib.bat
 ```
 
-Compilation writes a small launcher beside the native binary: `.bat` on
-Windows, `.sh` on POSIX. It forwards arguments and starts the compiled program,
-so you can run the launcher instead of the `.exe`.
+On POSIX, the launcher is `fib.sh` instead of `fib.bat`. KASI writes that small
+launcher next to the native binary; it forwards arguments and starts the
+compiled program, so you do not have to remember the exact output path.
+
+A few other useful commands:
 
 ```bash
 python -m kasi run examples/lists.py
 python -m kasi compiler        # show the native compiler being used
-python -m kasi bench           # compare CPython vs KASI (module: kasi.bench)
+python -m kasi bench           # compare CPython with KASI
 ```
 
----
+## How it works
 
-## What makes KASI different
+The pipeline is deliberately plain:
 
-### 1. Speculative specialization with runtime guards + PGO
+1. **Parse.** KASI uses `ast.parse`, so there is no custom syntax to learn.
+2. **Infer.** Unannotated parameters are inferred from their call sites:
+   `fib(30)` tells KASI that `n` is an `int`. Values it cannot prove become
+   `dynamic` instead of stopping the build. KASI records the inferred type,
+   source position, and rule for each expression.
+3. **Fold constants and `comptime`.** Constant expressions are evaluated during
+   compilation, and `@kasi.comptime` functions are run at compile time.
+4. **Emit C.** Typed values use `int64_t`, `double`, `bool`, `KStr *`,
+   `KList *`, and `KDict *`. Dynamic values use a tagged `KValue` runtime. C is
+   the primary portable IR. `--emit-llvm` needs an LLVM-enabled Zig or Clang;
+   the `ziglang` pip wheel does not include those extensions, so a normal pip
+   install should use `--emit-c`.
+5. **Build native.** The runtime and generated program are compiled as one C
+   translation unit with Zig's `build-exe -O ReleaseFast` or a system C
+   compiler. One translation unit plus `static inline` hot helpers gives the
+   optimiser plenty to inline without needing LTO.
+6. **Run.** The result is a standalone executable. No Python interpreter is
+   required.
 
-Inference guesses types; guards make a wrong guess **slow instead of wrong**.
-Each specialized function gets a boxed entry point that checks observed tags
-and dispatches to the native fast path when they match, otherwise to a generic
-`KValue` body.
+## What you get
+
+### Types without the typing
+
+KASI works out `int`, `float`, `bool`, `str`, `list[T]`, and `dict[T]` from the
+way values are used. You do not have to annotate anything. If a value really is
+unknown, KASI keeps it as a dynamic value rather than refusing to compile the
+program.
+
+### Guards when inference might be wrong
+
+Inference is a best guess until it is proven. With `--guards`, each specialised
+function gets a boxed entry point that checks the observed tags and dispatches to
+the native fast path when they match. If the guess is wrong, the program takes a
+slower path instead of producing a wrong result.
 
 ```bash
 python -m kasi compile app.py -o app.exe --guards
 ```
 
-Profile-guided AOT: build an instrumented binary, run it on representative
-input, feed the observed `KASI_TYPE:` events back into the final build:
+You can also feed real input back into the build with profile-guided AOT:
 
 ```bash
 python -m kasi compile app.py -o app.exe --train input.txt
@@ -63,12 +114,12 @@ python -m kasi compile app.py -o app.exe --train input.txt
 python -m kasi compile app.py -o app.exe --profile app.kprofile
 ```
 
-### 2. `comptime` — execute Python at compile time
+### Run Python at compile time
 
-Pure constant expressions are folded automatically, and functions marked
-`@kasi.comptime` run during compilation; constant calls are replaced by their
-results and the function disappears from the binary. Think Zig-style comptime
-without annotations.
+Constant expressions are folded automatically. Functions marked
+`@kasi.comptime` run during compilation, and constant calls are replaced with
+their results, so the function does not need to exist in the final binary. It is
+Zig-style comptime, without the extra syntax.
 
 ```python
 @kasi.comptime
@@ -78,13 +129,13 @@ def table(n):
 x = table(7)          # becomes the constant 50
 ```
 
-Folding can be disabled with `--no-comptime`.
+Use `--no-comptime` if you want to turn folding off.
 
-### 3. WASM and embedded targets
+### Build for WASM and embedded targets
 
-The bump allocator means no GC and deterministic memory, which suits browsers
-and microcontrollers. `--target` accepts Zig triples and friendly aliases such
-as `thumbv7m-none-eabi`:
+The bump allocator means no garbage collector and deterministic memory, which
+makes it a good fit for browsers and microcontrollers. `--target` accepts Zig
+triples and friendly aliases such as `thumbv7m-none-eabi`:
 
 ```bash
 python -m kasi compile app.py -o app.wasm --target wasm32-wasi
@@ -92,39 +143,44 @@ python -m kasi compile app.py -o app.wasm --target wasm32-freestanding
 python -m kasi compile app.py -o firmware.elf --target thumbv7m-none-eabi
 ```
 
-Freestanding targets get no-op I/O and a trap on exit; WASI links against libc.
+Freestanding targets get no-op I/O and a trap on exit. WASI links against libc.
 The `.sh` launcher looks for `wasmtime`, `wasmer`, or `wasmedge`.
 
-### 4. Explainable speed map
+### See where the speed went
 
-`--explain` writes a self-contained HTML report: green = native, amber =
-dynamic, red = degraded. Hover an expression to see its inferred type and the
-rule that produced it.
+`--explain` writes a self-contained HTML report. Green means native, amber means
+dynamic, and red means degraded. Hover over an expression to see its inferred
+type and the rule that produced it.
 
 ```bash
 python -m kasi compile app.py -o app.exe --explain speed.html
 python -m kasi explain app.py -o speed.html
-python -m kasi types app.py            # per-line types + rules
+python -m kasi types app.py            # per-line types and rules
 python -m kasi types app.py --json     # machine-readable provenance
 ```
 
-### 5. Compile-time diagnostics
+### Catch mistakes before the C compiler does
 
-Inference powers `-Wall`-style checks that are alien to normal Python tooling:
-constant division by zero, int64 overflow, out-of-range literal indexing,
-unreachable code, and every dynamic/degraded fallback.
+Because KASI already knows the types, it can warn about things Python normally
+lets you discover at runtime: constant division by zero, int64 overflow,
+out-of-range literal indexing, unreachable code, and every dynamic fallback.
 
 ```bash
 python -m kasi compile app.py -o app.exe -Wall
 python -m kasi lint app.py              # just the diagnostics
 ```
 
-Codes: `KASI001` division by zero, `KASI002` int overflow, `KASI003` bad literal
-index, `KASI004` unreachable code, `KASI005` degradation.
+The codes are:
 
-### 6. `kasi info` and reproducible builds
+- `KASI001` — division by zero
+- `KASI002` — integer overflow
+- `KASI003` — bad literal index
+- `KASI004` — unreachable code
+- `KASI005` — degradation to a dynamic path
 
-Every binary embeds a source hash, KASI version, target, and flags:
+### Builds you can inspect
+
+Every binary embeds the source hash, KASI version, target, and build flags:
 
 ```bash
 python -m kasi compile app.py -o app.exe --repro
@@ -132,23 +188,24 @@ python -m kasi info app.exe
 ```
 
 `--repro` uses a fixed build name, records the source basename, and drops
-`-mcpu native` so identical inputs produce identical binaries.
+`-mcpu native`, so identical inputs produce identical binaries.
 
-### 7. Library output
+### Use it as a library
 
-Produce a `.a` / `.so` / `.dll` with exported native-ABI functions taking plain
-`int64_t`, `double`, and pointers — embeddable from C, Rust, or Go without any
-Python runtime. Call the exported `kasi_init()` once to register methods.
+You can produce a `.a`, `.so`, or `.dll` with exported native-ABI functions that
+take plain `int64_t`, `double`, and pointers. That makes the result easy to call
+from C, Rust, or Go without bringing Python along for the ride. Call the exported
+`kasi_init()` once to register methods.
 
 ```bash
 python -m kasi compile app.py -o libapp.a --emit-lib static
 python -m kasi compile app.py -o libapp.so --emit-lib shared
 ```
 
-### 8. Native module ABI without `PyObject`
+### Call C without boxing
 
-Skip the Python C API entirely. Annotate a stub with `@kasi.native("header.h")`;
-KASI emits the include and calls the external C function with zero boxing.
+Skip the Python C API entirely. Mark a stub with `@kasi.native("header.h")` and
+KASI will include the header and call the external C function with zero boxing:
 
 ```python
 @kasi.native("mymath.h")
@@ -160,174 +217,68 @@ print(twice(3))
 
 Add header locations with `--include-dir DIR`.
 
-### 9. Autotuning
+### Let KASI tune itself
 
-The compiler benchmarks itself for your hardware: compile several flag
-variants, run each on your input, and install the fastest.
+The compiler can benchmark a few build variants on your machine, run them on
+your input, and keep the fastest one:
 
 ```bash
 python -m kasi tune app.py -o app.exe --reps 5 --input sample.txt
 ```
 
-### 10. Deterministic mode
+### Lock down allocation
 
-Expose the arena size and make any remaining dynamic path a compile error —
-ideal for latency-sensitive strategies where allocation surprises are not an
-option.
+Deterministic mode exposes the arena size and turns any remaining dynamic path
+into a compile error. That is useful when an unexpected allocation is worse than
+a failed build.
 
 ```bash
 python -m kasi compile strategy.py -o strategy.exe --arena-size 64M --deterministic
 ```
 
-### 11. First-class transpiler output
+### Read the generated C
 
-Readable, commented C you can inspect and ship:
+The C output is meant to be readable, not just machine food:
 
 ```bash
 python -m kasi transpile app.py -o app.c
 ```
 
----
+## What works today
 
-## Pipeline
-
-1. **Parse** — `ast.parse`, no custom syntax.
-2. **Type inference** — `int`, `float`, `bool`, `str`, `list[T]`, `dict[T]`.
-   Unannotated function parameters are inferred from their call sites:
-   `fib(30)` makes `n` an `int`. Unknown expressions become `dynamic`
-   instead of failing compilation. Every expression records its type, source
-   position, and the rule that inferred it.
-3. **Compile-time execution** — constant folding and `@kasi.comptime` inlining.
-4. **IR / C generation** — typed expressions use `int64_t`, `double`,
-   `bool`, `KStr *`, `KList *`, `KDict *`. Dynamic expressions use a tagged
-   `KValue` runtime. C is the primary portable IR. `--emit-llvm` needs an
-   LLVM-enabled Zig/Clang; the `ziglang` pip wheel omits LLVM extensions, so
-   KASI reports `LLVM IR not available; use --emit-c`.
-5. **Native compile** — the runtime and generated program are compiled as a
-   single C translation unit with Zig's `build-exe -O ReleaseFast` (or a system
-   C compiler). One TU plus `static inline` hot helpers gives full inlining
-   without needing LTO. Speed flags (`-mcpu native` on native builds, strip,
-   no frame pointers/unwind tables/stack checks) are on by default.
-6. **Run** — no Python interpreter is required for compiled programs.
-
-### Runtime platforms
-
-The runtime has a small platform layer:
-
-- **Windows** — `WriteFile`/`GetStdHandle` and `ExitProcess` (no CRT needed).
-- **Linux x86_64 / aarch64** — direct `write`/`exit_group` syscalls, no libc.
-- **Other POSIX targets (macOS, BSD, WASI, …)** — libc `write`/`_exit`.
-- **WASM freestanding / Cortex-M** — no host I/O, trap on exit.
-
-Use `--target` with a Zig target triple (or a common Rust-style alias). Plain
-Linux targets such as `x86_64-linux-musl` need no libc unless an automatic
-parallel reduction is emitted; in that case KASI links pthreads. Non-Linux
-POSIX targets need libc as before.
-
-## Status and honest expectations
-
-This is a focused AOT compiler, not a complete Python implementation. Native
-speedups of **100× or more** apply to **statically inferred loops and
-arithmetic** when the workload is large enough for compute to dominate process
-startup; short programs are startup-bound, and typed list/I-O workloads are
-typically a few times faster. Dynamic fallback code is slower than CPython
-because it is a small tagged-value interpreter, not CPython's runtime.
-
-### Speed work
-
-Native speed is the default; there is no "fast mode" to enable. The main
-techniques are:
-
-- `int`/`float` values stay as `int64_t`/`double` end-to-end — no boxing in
-  arithmetic or typed loops.
-- `range` loops lower to native `for` loops with hoisted bounds, not a
-  materialised list.
-- Typed list iteration goes straight to `KList->items[i]`; dict iteration walks
-  `KDict->entries[i]` directly.
-- Hot boxing/unboxing helpers (`k_from_int64`, `k_as_int64`, `k_truthy`, …) are
-  `static inline` in `kasi_runtime.h`, so box/unbox pairs fold away.
-- Runtime + program compile as one translation unit, letting the optimiser
-  inline across both without LTO.
-- Host-tuned, stripped, frame-pointer-free release builds.
-- Exception checks are elided inside functions proven to contain no raising
-  operation, so recursive numeric code such as `fib.py` keeps a bare
-  call/return path.
-- Pure, unary, recursive integer functions are automatically memoised with a
-  bounded cache; no decorator or source rewrite is needed.
-- Large, provably safe `range` reductions use native multicore workers. Only a
-  single pure integer `+=`/`-=` body with constant bounds qualifies; dynamic,
-  impure, small and custom-step loops stay serial. Pass `--no-parallel` to
-  disable it.
-- Native stdout is buffered, so a program with several `print` calls performs
-  one host write at exit instead of one syscall per line.
-
-`python -m kasi bench` reports both end-to-end speed and a compute-only estimate
-that subtracts measured empty-process startup. On short programs, startup is
-the floor: about 16 ms for KASI and 80–100 ms for CPython on this Windows
-machine. Large compute-heavy programs clear 100×; tiny I/O-bound programs do not.
-
-| Example | CPython | KASI | Speedup |
-| --- | --- | --- | --- |
-| `fib.py` | ~359 ms | ~15 ms | ~25× end-to-end |
-| `loop.py` (20M iterations) | ~4.40 s | ~15 ms | ~288× end-to-end |
-| `lists.py` | ~76 ms | ~17 ms | startup/I/O-bound; ~4.4× end-to-end |
-
-Numbers are from `python -m kasi bench` on the development machine;
-they vary with hardware, and Application Control can occasionally block a
-native run. Use `--repeats` to increase the sample count.
-
-### Track downloads
-
-PyPI does not expose page views, but aggregate downloads are available from
-[PyPI Stats](https://pypistats.org/). Record them over time with:
-
-```powershell
-python tools/track_downloads.py --csv downloads.csv
-```
-
-The script uses only the standard library and writes one row per UTC date.
-PyPI Stats updates once daily, so run it at most once per day. You can also
-query the API directly:
-
-```powershell
-python -m pip install pypistats
-pypistats recent kasi-compiler
-pypistats overall kasi-compiler
-```
-
-### Native fast paths
-
-Constants, names, arithmetic, comparisons, `if`/`while`/`for`, `range`,
-lists, strings, f-strings, `print`, `len`, `int`, `float`, `str`, `bool`,
-list/dict literals, list/dict comprehensions, `in`/`not in`, user functions,
-recursion, keyword arguments, `*args`, `**kwargs`, and `break`/`continue`.
+Most of the Python you would reach for in a small numeric or data-heavy program
+is supported on the native path: constants, names, arithmetic, comparisons,
+`if`/`while`/`for`, `range`, lists, strings, f-strings, `print`, `len`, `int`,
+`float`, `str`, `bool`, list and dict literals, list and dict comprehensions,
+`in`/`not in`, user functions, recursion, keyword arguments, `*args`, `**kwargs`,
+and `break`/`continue`.
 
 ### Exceptions and context managers
 
 `try`/`except`/`else`/`finally`, `raise`, bare re-raise, `except E as e`, tuple
-handlers, catch-all handlers, and `with` are compiled to a portable C state
-machine. No `setjmp`/`longjmp` is used, so the same code works on native, WASM,
-and embedded targets. `ZeroDivisionError`, `IndexError`, `AttributeError`,
-`TypeError`, `ValueError`, checked native division/modulo, and runtime failures
-are catchable. Exception classes participate in the same class hierarchy as
-ordinary classes: a subclass of `ValueError` is caught by `except ValueError`,
-and `Exception`/`BaseException` act as catch-all handlers. `with` calls
-`__enter__` and `__exit__` through the tagged object runtime, including cleanup
-on `return`/`break`/`continue` and suppression when `__exit__` returns true.
+handlers, catch-all handlers, and `with` all compile to a portable C state
+machine. KASI does not use `setjmp`/`longjmp`, so the same approach works on
+native, WASM, and embedded targets.
+
+`ZeroDivisionError`, `IndexError`, `AttributeError`, `TypeError`,
+`ValueError`, checked division and modulo, and runtime failures are catchable.
+Exception classes use the same hierarchy as ordinary classes, so a subclass of
+`ValueError` is caught by `except ValueError`, and `Exception` or
+`BaseException` acts as a catch-all. `with` calls `__enter__` and `__exit__`,
+including cleanup on `return`/`break`/`continue` and suppression when `__exit__`
+returns true.
 
 ### Classes, inheritance, and decorators
 
 Classes compile to a runtime class registry with depth-first MRO. `__init__`,
 instance fields, `isinstance`, `issubclass`, and zero-argument `super()` work,
-including inherited constructors and overridden methods. User exceptions follow
-the same registry, so custom exception subclasses are catchable by their
-parents.
+including inherited constructors and overridden methods. Custom exceptions use
+the same registry, so they can be caught by their parent classes.
 
-Ordinary Python decorators work: decorated functions are boxed as first-class
-`K_FUNC` values and applied through a callable trampoline. Nested functions and
-closures capture outer locals in a runtime dict. Only functions that are used as
-values (decorated, exported, or assigned) are boxed; direct calls keep their
-native fast path.
+Ordinary Python decorators work too. Decorated functions become first-class
+`K_FUNC` values and are applied through a callable trampoline. Nested functions
+and closures capture outer locals in a runtime dict. Only functions used as
+values are boxed; direct calls keep their native fast path.
 
 ```python
 def memo(fn):
@@ -345,9 +296,9 @@ print(square(7))
 ### Local imports
 
 Local `.py` files are resolved at compile time and merged into the same C
-translation unit — no embedded Python interpreter and no CPython ABI. Each
-module gets a runtime module object holding its exported functions, classes,
-and literal constants.
+translation unit. There is no embedded interpreter and no CPython ABI. Each
+module gets a runtime object holding its exported functions, classes, and
+literal constants.
 
 ```python
 import util
@@ -356,18 +307,20 @@ from util import add
 print(util.add(2, 3), add(4, 5))
 ```
 
-Dotted imports work too: `import pkg.child` binds `pkg`, and its `child`
+Dotted imports work as well: `import pkg.child` binds `pkg`, and its `child`
 submodule is reachable as `pkg.child`. Namespace-style parent packages are
-created automatically. Known limitations: module-level side effects are not
-emitted, `from ... import *` is unsupported, and unknown modules (for example
-`math`) still produce dynamic stub module objects with a warning. Use
-`@kasi.native` for a real zero-boxing C ABI.
+created automatically.
+
+There are a few limits here. Module-level side effects are not emitted,
+`from ... import *` is unsupported, and unknown modules such as `math` become
+dynamic stub module objects with a warning. If you need a real C function
+instead, use `@kasi.native`.
 
 ### Generators and coroutines
 
 `yield`, `yield from`, and `await` compile to lazy resume state machines backed
 by a tagged `K_GEN` runtime object. Captured locals and loop iterators live in a
-boxed dict so they survive suspension — no C stack is held across yields.
+boxed dict, so they survive suspension without keeping a C stack alive.
 
 ```python
 def counter(n):
@@ -384,12 +337,11 @@ print(next(g), next(g))
 ```
 
 Generators work as top-level functions, nested functions, and methods.
-`iter()`/`next()`/`StopIteration` follow the runtime iterator protocol.
+`iter()`, `next()`, and `StopIteration` follow the runtime iterator protocol.
 
-`async def` is lowered through the same machinery; `await` delegates to the
-awaited coroutine (`yield from` style), and `run()` drives a coroutine to
-completion and returns its result. This is a cooperative, single-threaded model
-— there is no event loop, tasks, or I/O scheduling yet.
+`async def` uses the same machinery. `await` delegates to the awaited coroutine,
+and `run()` drives it to completion. This is a cooperative, single-threaded
+model; there is no event loop, task scheduling, or async I/O yet.
 
 ```python
 async def add(a, b):
@@ -404,17 +356,83 @@ async def total(n):
 print(run(total(4)))
 ```
 
-### Remaining dynamic/degraded features
+### Known gaps
 
-- **Generator expressions** — `(x for x in ...)` still degrades to a dynamic
-  value with a warning; use a generator function or a list comprehension.
-- **Unknown stdlib modules** — dynamic stub module objects with a warning.
-- **`from ... import *`** — unsupported; skipped with a warning.
-- **Module side effects** — only exported definitions are emitted; top-level
-  statements in imported modules are not executed.
+- **Generator expressions** — `(x for x in ...)` still becomes a dynamic value
+  with a warning. Use a generator function or a list comprehension instead.
+- **Unknown stdlib modules** — these become dynamic stubs and produce a warning.
+- **`from ... import *`** — not supported; it is skipped with a warning.
+- **Module side effects** — imported modules only contribute their exported
+  definitions. Top-level statements in an imported module are not executed.
 
-Warnings are emitted during compilation, returned in `CompileResult.warnings`,
-and surfaced as `KASI005` diagnostics with `-Wall` / `kasi lint`.
+Warnings show up during compilation, are returned in `CompileResult.warnings`,
+and become `KASI005` diagnostics with `-Wall` or `kasi lint`.
+
+## Performance, without the hype
+
+Native speed is the default. There is no separate "fast mode" to turn on.
+
+The big numbers apply to statically inferred loops and arithmetic when the
+workload is large enough for compute to dominate process startup. Short
+programs are startup-bound, and typed list or I/O-heavy workloads are usually a
+few times faster rather than 100 times faster. The dynamic fallback is slower
+than CPython on purpose: it is a small tagged-value interpreter, not a copy of
+CPython's runtime.
+
+These are the main reasons the native path is quick:
+
+- Integers and floats stay as `int64_t` and `double` end to end, with no boxing
+  in arithmetic or typed loops.
+- `range` loops become native `for` loops with hoisted bounds. KASI does not
+  build a list first.
+- Typed list iteration goes straight to `KList->items[i]`; dict iteration walks
+  `KDict->entries[i]`.
+- Hot boxing and unboxing helpers such as `k_from_int64`, `k_as_int64`, and
+  `k_truthy` are `static inline` in `kasi_runtime.h`, so the optimiser can fold
+  the pairs away.
+- The runtime and the generated program compile as one translation unit, which
+  lets the optimiser inline across both without LTO.
+- Builds are host-tuned, stripped, and free of frame pointers and unwind tables.
+- Exception checks are removed inside functions that cannot raise, so recursive
+  numeric code like `fib.py` keeps a bare call and return path.
+- Pure, unary, recursive integer functions are memoised automatically with a
+  bounded 4096-entry cache. No decorator or source rewrite is needed.
+- Large, provably safe `range` reductions use native multicore workers. Only a
+  single pure integer `+=` or `-=` body with constant bounds qualifies. Dynamic,
+  impure, small, and custom-step loops stay serial. Use `--no-parallel` to turn
+  this off.
+- Native stdout is buffered, so a program with several `print` calls does one
+  host write at exit instead of one syscall per line.
+
+`python -m kasi bench` reports both end-to-end speed and a compute-only estimate
+that subtracts measured empty-process startup. On short programs, startup is the
+floor: roughly 16 ms for KASI and 80–100 ms for CPython on the development
+machine.
+
+| Example | CPython | KASI | Speedup |
+| --- | --- | --- | --- |
+| `fib.py` | ~359 ms | ~15 ms | ~25× end-to-end |
+| `loop.py` (20M iterations) | ~4.40 s | ~15 ms | ~288× end-to-end |
+| `lists.py` | ~76 ms | ~17 ms | startup/I/O-bound; ~4.4× end-to-end |
+
+These numbers come from `python -m kasi bench` on the development machine. They
+will vary with hardware, and Windows Application Control can occasionally block
+a freshly built executable. Use `--repeats` for a larger sample.
+
+## Platforms
+
+The runtime has a small platform layer:
+
+- **Windows** — `WriteFile`/`GetStdHandle` and `ExitProcess`, with no CRT needed.
+- **Linux x86_64 / aarch64** — direct `write`/`exit_group` syscalls, no libc.
+- **Other POSIX targets (macOS, BSD, WASI, and so on)** — libc `write` and
+  `_exit`.
+- **WASM freestanding / Cortex-M** — no host I/O, trap on exit.
+
+Use `--target` with a Zig target triple or a common Rust-style alias. Plain Linux
+targets such as `x86_64-linux-musl` need no libc unless KASI emits an automatic
+parallel reduction; in that case it links pthreads. Non-Linux POSIX targets need
+libc as before.
 
 ## Development
 
@@ -426,27 +444,40 @@ python -m pip install pytest
 python -m pytest -q
 ```
 
-Examples that show the dynamic feature set:
+There are examples for the more dynamic parts of the language:
 
 ```bash
 python -m kasi compile examples/features.py -o features.exe   # dicts, comprehensions, imports, try
 python -m kasi compile examples/objects.py  -o objects.exe    # classes, methods, kwargs, *args/**kwargs
 ```
 
-On machines where Application Control/Device Guard blocks newly built `.exe`
-files, the execution tests skip automatically; compile-only tests still verify
-the full native link. Set `KASI_SKIP_NATIVE_RUN=1` to force that behavior.
+On machines where Application Control or Device Guard blocks newly built `.exe`
+files, the execution tests skip automatically. The compile-only tests still
+verify the full native link. Set `KASI_SKIP_NATIVE_RUN=1` to force that
+behaviour.
 
-This package is self-contained: the C runtime sources ship inside the wheel,
-and no Python interpreter is needed to run compiled programs.
+The wheel is self-contained: the C runtime sources ship inside it, and compiled
+programs do not need a Python interpreter.
 
+### Downloads
 
-KASI Compiler v0.3.0 is live on PyPI 🚀
+PyPI does not expose page views, but aggregate downloads are available from
+[PyPI Stats](https://pypistats.org/). You can record them over time with:
 
-Normal Python. No annotations. No rewrites. AST → inferred types → C → native exe. No CPython at runtime.
+```powershell
+python tools/track_downloads.py --csv downloads.csv
+```
 
-New: PGO guards, comptime, WASM/embedded, self-tuning, type explainer, multicore reductions.
+The script only uses the standard library and writes one row per UTC date. PyPI
+Stats updates once a day, so running it once a day is enough. You can also query
+it directly:
 
-pip install kasi-compiler
+```powershell
+python -m pip install pypistats
+pypistats recent kasi-compiler
+pypistats overall kasi-compiler
+```
 
-pypi.org/project/kasi-compiler/0.3.0/
+## License
+
+MIT.
