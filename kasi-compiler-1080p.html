@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>KASI Compiler 1080p</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: #050812;
+    font-family: "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+  }
+  #poster {
+    position: relative;
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    color: #eaf6ff;
+    background:
+      radial-gradient(circle at 78% 18%, rgba(80, 70, 255, .30), transparent 34%),
+      radial-gradient(circle at 16% 82%, rgba(0, 214, 255, .22), transparent 38%),
+      linear-gradient(135deg, #050812 0%, #081225 48%, #050812 100%);
+  }
+  #poster::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background-image:
+      linear-gradient(rgba(120, 190, 255, .055) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(120, 190, 255, .055) 1px, transparent 1px);
+    background-size: 64px 64px;
+    mask-image: linear-gradient(to bottom, transparent, #000 18%, #000 76%, transparent);
+  }
+  #poster::after {
+    content: "";
+    position: absolute;
+    width: 760px;
+    height: 760px;
+    right: -240px;
+    top: -260px;
+    border: 1px solid rgba(120, 230, 255, .18);
+    border-radius: 50%;
+    box-shadow: 0 0 0 90px rgba(120, 230, 255, .025), 0 0 0 180px rgba(120, 230, 255, .015);
+  }
+  header {
+    position: absolute;
+    left: 110px;
+    top: 86px;
+    z-index: 2;
+  }
+  .kicker {
+    display: inline-flex;
+    align-items: center;
+    gap: 14px;
+    padding: 10px 20px;
+    border: 1px solid rgba(99, 230, 255, .35);
+    border-radius: 999px;
+    background: rgba(7, 20, 38, .72);
+    color: #79e6ff;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: 4px;
+    text-transform: uppercase;
+  }
+  .kicker .dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: #5df2d0;
+    box-shadow: 0 0 18px #5df2d0;
+  }
+  h1 {
+    margin: 28px 0 12px;
+    font-size: 104px;
+    line-height: .95;
+    letter-spacing: -4px;
+    font-weight: 800;
+    background: linear-gradient(92deg, #ffffff 8%, #84f0ff 48%, #a99bff 92%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    text-shadow: 0 0 44px rgba(110, 220, 255, .18);
+  }
+  .subtitle {
+    font-size: 30px;
+    color: #9ab4cc;
+    letter-spacing: .4px;
+  }
+  .subtitle b { color: #d9f7ff; font-weight: 650; }
+
+  .pipeline {
+    position: absolute;
+    left: 110px;
+    right: 110px;
+    top: 368px;
+    display: grid;
+    grid-template-columns: 1fr 66px 1fr 66px 1fr 66px 1fr;
+    align-items: center;
+    z-index: 3;
+  }
+  .card {
+    height: 356px;
+    border-radius: 26px;
+    border: 1px solid rgba(140, 200, 255, .20);
+    background: linear-gradient(180deg, rgba(17, 34, 61, .96), rgba(8, 18, 35, .96));
+    box-shadow: 0 28px 80px rgba(0, 0, 0, .45), inset 0 1px rgba(255, 255, 255, .05);
+    padding: 28px;
+    position: relative;
+    overflow: hidden;
+  }
+  .card::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: 4px;
+    background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  }
+  .card:nth-child(1) { --accent: #65e6ff; }
+  .card:nth-child(3) { --accent: #a99bff; }
+  .card:nth-child(5) { --accent: #ff9d6c; }
+  .card:nth-child(7) { --accent: #62f3c2; }
+  .stage {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 18px;
+    letter-spacing: 3px;
+    text-transform: uppercase;
+    color: var(--accent);
+    font-weight: 800;
+  }
+  .stage .num {
+    color: #5e7792;
+    font-size: 17px;
+    letter-spacing: 1px;
+  }
+  .code {
+    margin-top: 24px;
+    font-family: "Cascadia Code", "Consolas", monospace;
+    font-size: 22px;
+    line-height: 1.62;
+    color: #cfe3f5;
+  }
+  .code .kw { color: #ff8fc8; }
+  .code .fn { color: #7de6ff; }
+  .code .numc { color: #ffca83; }
+  .code .cm { color: #5f7892; }
+  .title {
+    margin-top: 26px;
+    font-size: 34px;
+    font-weight: 750;
+    letter-spacing: -.5px;
+    color: #f3fbff;
+  }
+  .detail {
+    margin-top: 12px;
+    font-size: 21px;
+    line-height: 1.5;
+    color: #8ea9c2;
+  }
+  .lattice {
+    margin-top: 34px;
+    position: relative;
+    height: 190px;
+  }
+  .lattice span {
+    position: absolute;
+    padding: 11px 17px;
+    border-radius: 12px;
+    border: 1px solid rgba(169, 155, 255, .45);
+    background: rgba(54, 43, 112, .35);
+    color: #dcd5ff;
+    font: 700 19px "Cascadia Code", Consolas, monospace;
+  }
+  .lattice span:nth-child(1) { left: 10px; top: 18px; }
+  .lattice span:nth-child(2) { left: 170px; top: 76px; }
+  .lattice span:nth-child(3) { left: 20px; top: 134px; }
+  .lattice svg { position: absolute; inset: 0; }
+  .chip {
+    margin: 48px auto 0;
+    width: 160px;
+    height: 160px;
+    border-radius: 26px;
+    border: 2px solid rgba(98, 243, 194, .6);
+    background:
+      repeating-linear-gradient(90deg, rgba(98,243,194,.14) 0 2px, transparent 2px 16px),
+      linear-gradient(145deg, rgba(26, 74, 70, .9), rgba(10, 29, 32, .95));
+    box-shadow: 0 0 60px rgba(98, 243, 194, .28), inset 0 0 30px rgba(98, 243, 194, .10);
+    display: grid;
+    place-items: center;
+    font-size: 54px;
+    font-weight: 900;
+    color: #8affd7;
+    transform: rotate(-4deg);
+  }
+  .native-sub {
+    margin-top: 22px;
+    text-align: center;
+    color: #7fe9c6;
+    font-size: 20px;
+    letter-spacing: 2px;
+    font-weight: 700;
+  }
+  .arrow {
+    position: relative;
+    height: 4px;
+    border-radius: 4px;
+    background: linear-gradient(90deg, rgba(117, 226, 255, .15), rgba(117, 226, 255, .9));
+    box-shadow: 0 0 22px rgba(117, 226, 255, .55);
+  }
+  .arrow::after {
+    content: "";
+    position: absolute;
+    right: -2px;
+    top: -9px;
+    width: 0;
+    height: 0;
+    border-left: 18px solid #9cecff;
+    border-top: 11px solid transparent;
+    border-bottom: 11px solid transparent;
+  }
+  .badges {
+    position: absolute;
+    left: 110px;
+    right: 110px;
+    bottom: 104px;
+    display: flex;
+    gap: 22px;
+    z-index: 3;
+  }
+  .badge {
+    min-width: 280px;
+    padding: 22px 28px;
+    border-radius: 20px;
+    border: 1px solid rgba(255,255,255,.14);
+    background: rgba(9, 21, 40, .82);
+    backdrop-filter: blur(8px);
+  }
+  .badge .value {
+    font-size: 46px;
+    font-weight: 850;
+    letter-spacing: -1px;
+    color: #ffffff;
+  }
+  .badge .label {
+    margin-top: 6px;
+    font-size: 16px;
+    letter-spacing: 2.6px;
+    text-transform: uppercase;
+    color: #7e9bb5;
+    font-weight: 700;
+  }
+  .badge.hot .value { color: #ffd08a; }
+  .badge.green .value { color: #7ef2ca; }
+  .badge.violet .value { color: #c2b4ff; }
+  footer {
+    position: absolute;
+    left: 110px;
+    right: 110px;
+    bottom: 46px;
+    display: flex;
+    justify-content: space-between;
+    color: #4f6c87;
+    font-size: 17px;
+    letter-spacing: 1.2px;
+    z-index: 3;
+  }
+</style>
+</head>
+<body>
+  <div id="poster">
+    <header>
+      <div class="kicker"><span class="dot"></span> Ahead-of-time Python compiler</div>
+      <h1>KASI COMPILER</h1>
+      <div class="subtitle"><b>Python source</b> → inferred types → <b>C</b> → native executable</div>
+    </header>
+
+    <section class="pipeline">
+      <div class="card">
+        <div class="stage"><span>01 · Source</span><span class="num">.py</span></div>
+        <div class="code">
+          <div><span class="kw">for</span> i <span class="kw">in</span> range(<span class="numc">40000000</span>):</div>
+          <div>&nbsp;&nbsp;&nbsp;&nbsp;total += i</div>
+          <div><span class="fn">print</span>(total)</div>
+          <div class="cm"># no annotations</div>
+        </div>
+        <div class="title">Normal Python</div>
+        <div class="detail">No decorators. No rewrites. No type hints.</div>
+      </div>
+
+      <div class="arrow"></div>
+
+      <div class="card">
+        <div class="stage"><span>02 · Infer</span><span class="num">ast</span></div>
+        <div class="title">Type lattice</div>
+        <div class="detail">Native <b>int64_t</b> and <b>double</b> values proven from the source.</div>
+        <div class="lattice">
+          <svg width="300" height="190" viewBox="0 0 300 190">
+            <path d="M58 48 L185 98 M58 158 L185 98" stroke="rgba(169,155,255,.35)" stroke-width="2" fill="none"/>
+          </svg>
+          <span>int</span><span>int64_t</span><span>range</span>
+        </div>
+      </div>
+
+      <div class="arrow"></div>
+
+      <div class="card">
+        <div class="stage"><span>03 · Emit</span><span class="num">.c</span></div>
+        <div class="code">
+          <div><span class="kw">int64_t</span> total = <span class="numc">0</span>;</div>
+          <div><span class="kw">for</span> (<span class="kw">int64_t</span> i = <span class="numc">0</span>;</div>
+          <div>&nbsp;&nbsp;&nbsp;&nbsp;i &lt; <span class="numc">40000000</span>; ++i)</div>
+          <div>&nbsp;&nbsp;total += i;</div>
+        </div>
+        <div class="title">Native C</div>
+        <div class="detail">Boxing removed. Exception checks elided when provably safe.</div>
+      </div>
+
+      <div class="arrow"></div>
+
+      <div class="card">
+        <div class="stage"><span>04 · Run</span><span class="num">exe</span></div>
+        <div class="chip">K</div>
+        <div class="native-sub">STANDALONE BINARY</div>
+        <div class="detail" style="text-align:center">No CPython ABI. No Python runtime.</div>
+      </div>
+    </section>
+
+    <section class="badges">
+      <div class="badge hot">
+        <div class="value">466×</div>
+        <div class="label">Measured on 40M loop</div>
+      </div>
+      <div class="badge violet">
+        <div class="value">100×</div>
+        <div class="label">Large compute workloads</div>
+      </div>
+      <div class="badge green">
+        <div class="value">MULTICORE</div>
+        <div class="label">Safe automatic reductions</div>
+      </div>
+      <div class="badge">
+        <div class="value">0</div>
+        <div class="label">Annotations required</div>
+      </div>
+    </section>
+
+    <footer>
+      <span>KASI COMPILER · MIT LICENSE · v0.2.0+</span>
+      <span>parse → infer → emit C → compile native</span>
+    </footer>
+  </div>
+  <script src="kasi-compiler-render.js"></script>
+</body>
+</html>

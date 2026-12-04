@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kasi-compiler"
+version = "0.3.0"
+description = "Ahead-of-time Python compiler: AST, type inference, C, native executable"
+readme = { file = "README.md", content-type = "text/markdown" }
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "KASI Compiler contributors" }]
+keywords = ["compiler", "python", "aot", "native", "codegen", "type-inference"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Compilers",
+]
+
+[project.optional-dependencies]
+zig = ["ziglang"]
+
+[project.scripts]
+kasi = "kasi.__main__:main"
+
+[tool.setuptools]
+packages = ["kasi", "kasi.runtime"]
+
+[tool.setuptools.package-data]
+kasi = ["runtime/*.h", "runtime/*.c"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
