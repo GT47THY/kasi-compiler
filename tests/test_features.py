@@ -221,7 +221,7 @@ def test_repro_uses_source_basename(tmp_path: Path) -> None:
 @pytest.mark.skipif(not _has_compiler(), reason="no C compiler installed")
 def test_deterministic_rejects_dynamic_fallback(tmp_path: Path) -> None:
     source = tmp_path / "dynamic.py"
-    source.write_text("import math\nprint(1)\n", encoding="utf-8")
+    source.write_text("import os\nprint(1)\n", encoding="utf-8")
     with pytest.raises(RuntimeError, match="deterministic build rejected"):
         compile_file(source, output=tmp_path / "out.exe", deterministic=True)
 
@@ -735,3 +735,83 @@ def test_native_async_await_run(tmp_path: Path) -> None:
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout == "6\n"
 
+
+def test_native_builtin_list_and_str_methods(tmp_path: Path) -> None:
+    source = (
+        "xs = [3, 1, 2]\n"
+        "xs.append(4)\n"
+        "xs.sort()\n"
+        "xs.reverse()\n"
+        "print(xs, xs.pop(), xs.index(2), xs.count(1))\n"
+        "text = '  Hello World  '\n"
+        "print(text.strip().lower().split())\n"
+        "print('-'.join(['a', 'b']), 'abc'.upper(), 'abc'.startswith('a'))\n"
+        "d = {'a': 1}\n"
+        "d.setdefault('b', 2)\n"
+        "print(d.get('b'), d.keys(), d.values())\n"
+    )
+    completed = _compile_and_run(source, tmp_path, "methods")
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout == "[4, 3, 2] 1 2 0\n['hello', 'world']\na-b ABC True\n2 ['a', 'b'] [1, 2]\n"
+
+
+def test_native_builtins_and_slicing(tmp_path: Path) -> None:
+    source = (
+        "xs = [1, 2, 3, 4, 5]\n"
+        "print(min(xs), max(xs), sum(xs), sorted(xs, reverse=True))\n"
+        "print(any(xs), all(xs), list(reversed(xs)))\n"
+        "print(xs[1:4], xs[::-1], xs[-1], xs[-3:])\n"
+        "print(abs(-7), round(2.6), divmod(7, 2), chr(65), ord('A'), repr('x'))\n"
+    )
+    completed = _compile_and_run(source, tmp_path, "builtins")
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout == (
+        "1 5 15 [5, 4, 3, 2, 1]\n"
+        "True True [5, 4, 3, 2, 1]\n"
+        "[2, 3, 4] [5, 4, 3, 2, 1] 5 [3, 4, 5]\n"
+        "7 3 [3, 1] A 65 'x'\n"
+    )
+
+
+def test_native_global_nonlocal_walrus_assert(tmp_path: Path) -> None:
+    source = (
+        "count = 0\n"
+        "def bump():\n"
+        "    global count\n"
+        "    count += 1\n"
+        "\n"
+        "def outer():\n"
+        "    total = 0\n"
+        "    def add(n):\n"
+        "        nonlocal total\n"
+        "        total += n\n"
+        "        return total\n"
+        "    return add\n"
+        "\n"
+        "bump()\n"
+        "bump()\n"
+        "f = outer()\n"
+        "assert f(3) == 3\n"
+        "if (n := f(4)) == 7:\n"
+        "    print(count, n)\n"
+    )
+    completed = _compile_and_run(source, tmp_path, "scope")
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout == "2 7\n"
+
+
+def test_native_math_json_modules(tmp_path: Path) -> None:
+    source = (
+        "import math\n"
+        "import json\n"
+        "from math import sqrt, pi\n"
+        "print(math.floor(3.9), math.ceil(3.1), round(sqrt(16)))\n"
+        "print(math.gcd(12, 18), math.factorial(5))\n"
+        "print(round(pi, 2))\n"
+        "text = json.dumps({'a': [1, 2], 'b': True})\n"
+        "data = json.loads(text)\n"
+        "print(data['a'][1], data['b'])\n"
+    )
+    completed = _compile_and_run(source, tmp_path, "native_modules")
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout == "3 4 4\n6 120\n3.14\n2 True\n"

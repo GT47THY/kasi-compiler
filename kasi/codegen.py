@@ -67,6 +67,55 @@ BUILTIN_CLASS_BASES: dict[str, tuple[str, ...]] = {
     "ValueError": ("Exception",),
 }
 
+# Modules implemented directly by the native runtime. Importing one of these
+# never touches the dynamic module registry; calls compile to C function calls.
+BUILTIN_MODULES = {"math", "random", "json"}
+
+MATH_CONSTANTS = {
+    "pi": "3.14159265358979323846",
+    "e": "2.71828182845904523536",
+    "tau": "6.28318530717958647692",
+    "inf": "(1.0/0.0)",
+    "nan": "(0.0/0.0)",
+}
+
+MATH_UNARY_FLOAT = {
+    "sqrt": "k_math_sqrt",
+    "exp": "k_math_exp",
+    "log": "k_math_log",
+    "log2": "k_math_log2",
+    "log10": "k_math_log10",
+    "sin": "k_math_sin",
+    "cos": "k_math_cos",
+    "tan": "k_math_tan",
+    "asin": "k_math_asin",
+    "acos": "k_math_acos",
+    "atan": "k_math_atan",
+    "fabs": "k_math_fabs",
+    "degrees": "k_math_degrees",
+    "radians": "k_math_radians",
+}
+
+MATH_BINARY_FLOAT = {
+    "atan2": "k_math_atan2",
+    "hypot": "k_math_hypot",
+    "pow": "k_pow_f64",
+    "fmod": "k_fmod_f64",
+    "copysign": "k_math_copysign",
+}
+
+MATH_INT_FUNCS = {
+    "factorial": "k_math_factorial",
+    "isqrt": "k_math_isqrt",
+}
+
+MATH_INT_BINARY = {
+    "gcd": "k_math_gcd",
+    "lcm": "k_math_lcm",
+    "comb": "k_math_comb",
+    "perm": "k_math_perm",
+}
+
 
 DYN_BINOP = {
     ast.Add: "k_add",
@@ -194,6 +243,13 @@ class CodeGen:
         self.modules: dict = modules or {}
         self._module_vars: set[str] = set()
         self._module_var_names: dict[str, str] = {}
+        self._builtin_aliases: dict[str, tuple[str, str]] = {}
+        self._global_names: set[str] = set()
+        self._function_globals: dict[str, set[str]] = {}
+        self._function_nonlocals: dict[str, set[str]] = {}
+        self._current_globals: set[str] = set()
+        self._current_function_name: Optional[str] = None
+        self._scope_var: Optional[str] = None
         self.gen_ctx: Optional[dict] = None
         self._pure_funcs: dict[str, bool] = {}
         self._memo_funcs: dict[str, str] = {}
@@ -227,6 +283,108 @@ class CodeGen:
         if info is not None and node.attr in info.exports:
             return info.exports[node.attr][0]
         return None
+
+    def _builtin_module_of(self, node: ast.expr) -> Optional[str]:
+        """Return the native module name bound to ``node``, if any."""
+        if isinstance(node, ast.Name):
+            module = self._module_var_names.get(self._c_var(node.id))
+            return module if module in BUILTIN_MODULES else None
+        return None
+
+    def _builtin_attr(self, node: ast.Attribute) -> Optional[tuple[str, str]]:
+        module = self._builtin_module_of(node.value)
+        if module is None:
+            return None
+        return module, node.attr
+
+    def _collect_scope_declarations(self, tree: ast.Module) -> None:
+        """Pre-scan global/nonlocal declarations for the whole program."""
+        self._global_names = set()
+        self._function_globals = {}
+        self._function_nonlocals = {}
+        self._function_captured = {}
+
+        def own_declarations(body: list[ast.stmt]) -> tuple[set[str], set[str]]:
+            globals_: set[str] = set()
+            nonlocals_: set[str] = set()
+            for node in walk_own_body(body):
+                if isinstance(node, ast.Global):
+                    globals_.update(node.names)
+                elif isinstance(node, ast.Nonlocal):
+                    nonlocals_.update(node.names)
+            return globals_, nonlocals_
+
+        def nested_functions(body: list[ast.stmt]):
+            for node in walk_own_body(body):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    yield node
+
+        for fi in self.funcs.values():
+            if fi.node is None:
+                continue
+            globals_, declared_nonlocals = own_declarations(fi.body)
+            if globals_:
+                self._function_globals[fi.name] = globals_
+                self._global_names.update(globals_)
+            if declared_nonlocals:
+                self._function_nonlocals[fi.name] = declared_nonlocals
+            # A nested function's `nonlocal x` belongs to this enclosing scope,
+            # so the enclosing function must keep that name in a shared dict.
+            captured: set[str] = set()
+            for nested in nested_functions(fi.body):
+                _, declared = own_declarations(nested.body)
+                captured.update(declared)
+                if declared:
+                    nested_name = self.inf.func_nodes.get(id(nested))
+                    nested_fi = self.funcs.get(nested_name or "")
+                    if nested_fi is not None:
+                        captured.update(nested_fi.free_vars)
+            if captured:
+                self._function_captured[fi.name] = captured
+
+    def _in_global(self, name: str) -> bool:
+        return name in self._current_globals
+
+    def _in_nonlocal(self, name: str) -> bool:
+        return self._scope_var is not None and name in self._function_nonlocals.get(
+            self._current_function_name or "", set()
+        )
+
+    def _in_scope(self, name: str) -> bool:
+        """A local of the current function that a nested closure mutates."""
+        return self._scope_var is not None and name in self._function_captured.get(
+            self._current_function_name or "", set()
+        )
+
+    def _open_scope(self, fi, seed: dict[str, str] | None = None) -> None:
+        """Keep closure-captured locals in a dict shared with nested functions."""
+        captured = self._function_captured.get(fi.name)
+        if not captured:
+            return
+        self._scope_var = "__kasi_scope"
+        self.line(1, "KDict *__kasi_scope = k_dict_new();")
+        sources = seed or {}
+        for name in captured:
+            if name not in sources:
+                continue
+            value = sources[name]
+            self.line(
+                1,
+                f"k_dict_set(__kasi_scope, k_from_str(k_str_new({c_string(name)})), "
+                f"{value});",
+            )
+
+    def _scope_get(self, name: str) -> str:
+        return (
+            f"k_dict_get({self._scope_var}, k_from_str(k_str_new({c_string(name)})))"
+        )
+
+    def _scope_set(self, name: str, code: str, ty: Ty, indent: int) -> None:
+        self.line(
+            indent,
+            f"k_dict_set({self._scope_var}, k_from_str(k_str_new({c_string(name)})), "
+            f"{self.wrap(code, ty)});",
+        )
 
     def _enter_function(self) -> tuple[str, Optional[str]]:
         """Open a C function body with a label for unhandled active exceptions."""
@@ -678,6 +836,7 @@ class CodeGen:
         self._compute_pure_functions(tree)
         self._find_memoizable_functions()
         self._collect_parallel_work(tree)
+        self._collect_scope_declarations(tree)
         if self.transpile:
             self.lines.append("/* Inferred signatures: */")
             for fi in self.funcs.values():
@@ -900,6 +1059,9 @@ class CodeGen:
             self.current_ret = NONE
             self.declared = {}
             env: dict[str, Ty] = {}
+            self._current_function_name = None
+            self._current_globals = set(self._global_names)
+            self._scope_var = None
             self._push_local_funcs()
             end_label, previous_end = self._enter_function()
             self.line(1, "kasi_init();")
@@ -909,6 +1071,7 @@ class CodeGen:
                 self.stmt(stmt, 1, env)
             self._leave_function(end_label, previous_end)
             self._pop_local_funcs()
+            self._current_globals = set()
             self.line(1, "k_check_uncaught();")
             self.line(1, "k_exit(0);")
             self.lines.append("}")
@@ -1159,6 +1322,14 @@ class CodeGen:
         saved_ctx = self.gen_ctx
         saved_declared = self.declared
         saved_ret = self.current_ret
+        saved_name, saved_globals, saved_scope = (
+            self._current_function_name,
+            self._current_globals,
+            self._scope_var,
+        )
+        self._current_function_name = fi.name
+        self._current_globals = self._function_globals.get(fi.name, set())
+        self._scope_var = None
         self.gen_ctx = {
             "gen": "__kasi_gen",
             "locals": "__kasi_locals",
@@ -1182,6 +1353,9 @@ class CodeGen:
         self.lines.append("")
         self.declared = saved_declared
         self.current_ret = saved_ret
+        self._current_function_name = saved_name
+        self._current_globals = saved_globals
+        self._scope_var = saved_scope
 
     def _gen_yield(self, node, code: str, ty: Ty) -> tuple[str, Ty]:
         label, state = (self.gen_ctx or {})["labels"][id(node)]
@@ -1214,10 +1388,22 @@ class CodeGen:
         self.current_ret = fi.ret
         self.declared = {name: ty for name, ty in fi.params}
         env = {name: ty for name, ty in fi.params}
+        saved_name, saved_globals, saved_scope = (
+            self._current_function_name,
+            self._current_globals,
+            self._scope_var,
+        )
+        self._current_function_name = fi.name
+        self._current_globals = self._function_globals.get(fi.name, set())
+        self._scope_var = None
         self._push_local_funcs()
         self.lines.append(self._prototype(fi))
         self.lines.append("{")
         end_label, previous_end = self._enter_function()
+        self._open_scope(
+            fi,
+            {name: self.wrap(name, ty) for name, ty in fi.params},
+        )
         for stmt in fi.body:
             self.stmt(stmt, 1, env)
         self._leave_function(end_label, previous_end)
@@ -1227,6 +1413,9 @@ class CodeGen:
         self.lines.append("}")
         self.lines.append("")
         self._pop_local_funcs()
+        self._current_function_name = saved_name
+        self._current_globals = saved_globals
+        self._scope_var = saved_scope
 
     def _method(self, fi) -> None:
         """Emit a boxed method body plus the KMethodEx trampoline."""
@@ -1239,6 +1428,14 @@ class CodeGen:
         self.declared = {}
         env: dict[str, Ty] = {}
         self._class_stack.append(fi.class_name or "")
+        saved_name, saved_globals, saved_scope = (
+            self._current_function_name,
+            self._current_globals,
+            self._scope_var,
+        )
+        self._current_function_name = fi.name
+        self._current_globals = self._function_globals.get(fi.name, set())
+        self._scope_var = None
         self._push_local_funcs()
         end_label, previous_end = self._enter_function()
         fixed = [name for name, _ in fi.params if name not in (fi.vararg, fi.kwarg)]
@@ -1305,6 +1502,9 @@ class CodeGen:
                 self.line(1, f"KDict *{fi.kwarg} = kwargs;")
                 self.declared[fi.kwarg] = DICT
                 env[fi.kwarg] = DICT
+            self._open_scope(
+                fi, {name: name for name in fixed}
+            )
             for stmt in fi.body:
                 self.stmt(stmt, 1, env)
             self.line(1, "return k_none(); /* implicit return */")
@@ -1313,6 +1513,9 @@ class CodeGen:
         self.lines.append("")
         self._class_stack.pop()
         self._pop_local_funcs()
+        self._current_function_name = saved_name
+        self._current_globals = saved_globals
+        self._scope_var = saved_scope
         self.lines.append(
             f"static KValue {cname}__trampoline(KValue self, int argc, KValue *argv, "
             "KDict *kwargs) {"
@@ -1334,6 +1537,14 @@ class CodeGen:
         env: dict[str, Ty] = {}
         cls = self._enclosing_class(fi)
         self._class_stack.append(cls)
+        saved_name, saved_globals, saved_scope = (
+            self._current_function_name,
+            self._current_globals,
+            self._scope_var,
+        )
+        self._current_function_name = fi.name
+        self._current_globals = self._function_globals.get(fi.name, set())
+        self._scope_var = None
         self._push_local_funcs()
         end_label, previous_end = self._enter_function()
 
@@ -1430,6 +1641,23 @@ class CodeGen:
                 self.line(1, f"KDict *{fi.kwarg} = kwargs;")
                 self.declared[fi.kwarg] = DICT
                 env[fi.kwarg] = DICT
+            captured = self._function_captured.get(fi.name)
+            if captured or self._function_nonlocals.get(fi.name):
+                self.line(
+                    1,
+                    "KDict *__kasi_scope = (__kasi_closure.tag == K_DICT) ? "
+                    "__kasi_closure.as.d : k_dict_new();",
+                )
+                self._scope_var = "__kasi_scope"
+                bound = {name for name, _ in fi.params} | set(fi.free_vars)
+                for name in captured or set():
+                    if name not in bound:
+                        continue
+                    self.line(
+                        1,
+                        f"k_dict_set(__kasi_scope, k_from_str(k_str_new({c_string(name)})), "
+                        f"{name});",
+                    )
             for stmt in fi.body:
                 self.stmt(stmt, 1, env)
             self.line(1, "return k_none(); /* implicit return */")
@@ -1439,6 +1667,9 @@ class CodeGen:
         self.lines.append("")
         self._pop_local_funcs()
         self._class_stack.pop()
+        self._current_function_name = saved_name
+        self._current_globals = saved_globals
+        self._scope_var = saved_scope
 
         self.lines.append(
             f"static KValue {cname}__value(KValue closure, int argc, "
@@ -1626,6 +1857,10 @@ class CodeGen:
             return "k_none()", NONE
 
         if isinstance(node, ast.Name):
+            if self._in_global(node.id):
+                return f"k_global_get({c_string(node.id)})", DYN
+            if self._in_nonlocal(node.id) or self._in_scope(node.id):
+                return self._scope_get(node.id), DYN
             if self.gen_ctx and node.id in self.gen_ctx["names"]:
                 return self._gen_load(node.id), DYN
             ty = env.get(node.id, DYN)
@@ -1723,21 +1958,57 @@ class CodeGen:
 
         if isinstance(node, ast.Subscript):
             base, base_ty = self.expr(node.value, env)
+            if isinstance(node.slice, ast.Slice):
+                return self._slice_expr(base, base_ty, node.slice, env)
             index, index_ty = self.expr(node.slice, env)
             idx = self.coerce(index, index_ty, INT)
-            if base_ty.kind == "list":
-                value = f"{base}->items[{idx}]"
-                elem = base_ty.elem or DYN
+            if base_ty.kind in ("list", "range"):
+                value = f"k_list_get({base}, {idx})"
+                elem = base_ty.elem or (INT if base_ty.kind == "range" else DYN)
                 return self.unwrap(value, elem), elem
-            if base_ty.kind == "range":
-                return f"{base}->items[{idx}]", DYN
             if base_ty.kind == "dict":
                 value = f"k_dict_get({base}, {self.wrap(index, index_ty)})"
                 elem = base_ty.elem or DYN
                 return self.unwrap(value, elem), elem
             if base_ty.kind == "str":
                 return f"k_str_char({base}, {idx})", STR
-            return f"k_list_get({self.unwrap(base, LIST())}, {idx})", DYN
+            return f"k_getitem({self.wrap(base, base_ty)}, {self.wrap(index, index_ty)})", DYN
+
+        if isinstance(node, ast.NamedExpr):
+            code, ty = self.expr(node.value, env)
+            target = node.target
+            if isinstance(target, ast.Name):
+                if self._in_global(target.id):
+                    self.line(
+                        self.current_indent,
+                        f"k_global_set({c_string(target.id)}, {self.wrap(code, ty)});",
+                    )
+                    env[target.id] = DYN
+                    return f"k_global_get({c_string(target.id)})", DYN
+                if self._in_nonlocal(target.id):
+                    self._scope_set(target.id, code, ty, self.current_indent)
+                    env[target.id] = DYN
+                    return self._scope_get(target.id), DYN
+                name = self._c_var(target.id)
+                if self.gen_ctx and target.id in self.gen_ctx["names"]:
+                    self._gen_set(target.id, code, ty, self.current_indent)
+                    env[target.id] = DYN
+                    return self._gen_load(target.id), DYN
+                if name not in self.declared:
+                    temp = self.tmp()
+                    self.line(self.current_indent, f"{ctype(ty)} {temp} = {code};")
+                    self.line(self.current_indent, f"{ctype(ty)} {name} = {temp};")
+                    self.declared[name] = ty
+                else:
+                    temp = self.tmp()
+                    declared_ty = self.declared[name]
+                    self.line(self.current_indent, f"{ctype(declared_ty)} {temp} = {self.coerce(code, ty, declared_ty)};")
+                    self.line(self.current_indent, f"{name} = {temp};")
+                    ty = declared_ty
+                env[target.id] = ty
+                return name, ty
+            self.warn(node, "walrus target must be a simple name")
+            return code, ty
 
         if isinstance(node, ast.Call):
             return self.call(node, env)
@@ -1765,6 +2036,9 @@ class CodeGen:
             return result, STR
 
         if isinstance(node, ast.Attribute):
+            module = self._builtin_module_of(node.value)
+            if module == "math" and node.attr in MATH_CONSTANTS:
+                return MATH_CONSTANTS[node.attr], FLOAT
             kind = self._module_attr_kind(node)
             base, base_ty = self.expr(node.value, env)
             if kind:
@@ -1777,6 +2051,32 @@ class CodeGen:
 
         self.warn(node, f"{type(node).__name__} expression is not supported; yielded dynamic None")
         return "k_none()", DYN
+
+    def _slice_expr(
+        self, base: str, base_ty: Ty, node: ast.Slice, env: dict[str, Ty]
+    ) -> tuple[str, Ty]:
+        """Lower ``a[start:stop:step]`` with Python's clamping rules."""
+        values: list[tuple[str, bool]] = []
+        for attribute in ("lower", "upper", "step"):
+            part = getattr(node, attribute)
+            if part is None:
+                values.append(("((int64_t)0)", False))
+            else:
+                code, ty = self.expr(part, env)
+                values.append((self.coerce(code, ty, INT), True))
+        start, has_start = values[0]
+        stop, has_stop = values[1]
+        step, has_step = values[2]
+        arguments = (
+            f"{start}, {stop}, {step}, "
+            f"{str(has_start).lower()}, {str(has_stop).lower()}, {str(has_step).lower()}"
+        )
+        if base_ty.kind in ("list", "range"):
+            elem = base_ty.elem or (INT if base_ty.kind == "range" else DYN)
+            return f"k_list_slice({base}, {arguments})", LIST(elem)
+        if base_ty.kind == "str":
+            return f"k_str_slice({base}, {arguments})", STR
+        return f"k_slice_dyn({self.wrap(base, base_ty)}, {arguments})", DYN
 
     def comprehension(
         self, node: ast.ListComp | ast.DictComp, env: dict[str, Ty]
@@ -2018,6 +2318,8 @@ class CodeGen:
         return {
             "print", "len", "range", "int", "float", "str", "bool", "list", "dict",
             "isinstance", "issubclass", "super", "iter", "next", "run",
+            "abs", "min", "max", "sum", "sorted", "enumerate", "zip", "any", "all",
+            "round", "reversed", "map", "filter", "divmod", "chr", "ord", "repr",
         }
 
     def _class_names(self, node: ast.AST) -> list[str]:
@@ -2037,6 +2339,12 @@ class CodeGen:
 
     def call(self, node: ast.Call, env: dict[str, Ty]) -> tuple[str, Ty]:
         name = node.func.id if isinstance(node.func, ast.Name) else None
+        if isinstance(node.func, ast.Name):
+            alias = self._builtin_aliases.get(name)
+            if alias is not None:
+                direct = self._builtin_module_call(alias[0], alias[1], node, env)
+                if direct is not None:
+                    return direct
         if isinstance(node.func, ast.Attribute):
             return self.method_call(node, env)
         if not isinstance(node.func, ast.Name):
@@ -2167,8 +2475,11 @@ class CodeGen:
 
         if name == "list":
             if args:
-                return args[0]
-            return "k_list_from(0)", LIST(DYN)
+                code, ty = args[0]
+                if is_list(ty):
+                    return code, ty
+                return f"k_iterable_list({self.wrap(code, ty)})", LIST(DYN)
+            return "k_list_new()", LIST(DYN)
 
         if name == "dict":
             if args:
@@ -2195,6 +2506,122 @@ class CodeGen:
         if name == "run":
             code, ty = args[0] if args else ("k_none()", DYN)
             return f"k_coroutine_run({self.wrap(code, ty)})", DYN
+
+        if name == "abs" and args:
+            code, ty = args[0]
+            call = f"k_abs({self.wrap(code, ty)})"
+            if ty.kind in ("int", "bool"):
+                return self.unwrap(call, INT), INT
+            if ty.kind == "float":
+                return self.unwrap(call, FLOAT), FLOAT
+            return call, DYN
+
+        if name in ("min", "max") and args:
+            argc, array = self._pack_args(args)
+            return f"k_builtin_{name}({argc}, {array})", DYN
+
+        if name == "sum" and args:
+            code, ty = args[0]
+            start = self.wrap(*args[1]) if len(args) > 1 else "k_from_int64(0)"
+            if len(args) == 1 and is_list(ty) and ty.elem is not None:
+                if ty.elem.kind == "int":
+                    return f"k_sum_int_list({code})", INT
+                if ty.elem.kind == "float":
+                    return f"k_sum_float_list({code})", FLOAT
+            return f"k_builtin_sum({self.wrap(code, ty)}, {start})", DYN
+
+        if name == "sorted" and args:
+            code, ty = args[0]
+            reverse = "false"
+            for keyword in node.keywords:
+                if keyword.arg == "reverse":
+                    rev_code, rev_ty = self.expr(keyword.value, env)
+                    reverse = self.as_cond(rev_code, rev_ty)
+            if len(args) > 1:
+                reverse = self.as_cond(*args[1][:2])
+            elem = ty.elem if is_list(ty) else DYN
+            return (
+                self.unwrap(
+                    f"k_builtin_sorted({self.wrap(code, ty)}, {reverse})",
+                    LIST(elem),
+                ),
+                LIST(elem),
+            )
+
+        if name == "enumerate" and args:
+            code, ty = args[0]
+            start = "0"
+            if len(args) > 1:
+                start = self.coerce(*args[1], INT)
+            return (
+                f"k_builtin_enumerate({self.wrap(code, ty)}, (int64_t){start})",
+                DYN,
+            )
+
+        if name == "zip":
+            argc, array = self._pack_args(args)
+            return f"k_builtin_zip({argc}, {array})", DYN
+
+        if name in ("any", "all") and args:
+            code, ty = args[0]
+            return (
+                self.unwrap(
+                    f"k_builtin_any({self.wrap(code, ty)}, "
+                    f"{'true' if name == 'all' else 'false'})",
+                    BOOL,
+                ),
+                BOOL,
+            )
+
+        if name == "round" and args:
+            code, ty = args[0]
+            extra = args[1:]
+            argc, array = self._pack_args(extra)
+            result_ty = INT if not extra else FLOAT
+            result = f"k_builtin_round({self.wrap(code, ty)}, {argc}, {array})"
+            return self.unwrap(result, result_ty), result_ty
+
+        if name == "divmod" and len(args) == 2:
+            (a_code, a_ty), (b_code, b_ty) = args
+            return (
+                f"k_builtin_divmod({self.wrap(a_code, a_ty)}, "
+                f"{self.wrap(b_code, b_ty)})",
+                DYN,
+            )
+
+        if name == "chr" and args:
+            code, ty = args[0]
+            return (
+                self.unwrap(f"k_builtin_chr({self.coerce(code, ty, INT)})", STR),
+                STR,
+            )
+
+        if name == "ord" and args:
+            code, ty = args[0]
+            return f"k_builtin_ord({self.coerce(code, ty, STR)})", INT
+
+        if name == "repr" and args:
+            code, ty = args[0]
+            return (
+                self.unwrap(f"k_builtin_repr({self.wrap(code, ty)})", STR),
+                STR,
+            )
+
+        if name == "reversed" and args:
+            code, ty = args[0]
+            elem = ty.elem if is_list(ty) else DYN
+            return (
+                self.unwrap(f"k_builtin_reversed({self.wrap(code, ty)})", LIST(elem)),
+                LIST(elem),
+            )
+
+        if name in ("map", "filter") and len(args) == 2:
+            (fn_code, fn_ty), (seq_code, seq_ty) = args
+            call = (
+                f"k_builtin_{name}({self.wrap(fn_code, fn_ty)}, "
+                f"{self.wrap(seq_code, seq_ty)})"
+            )
+            return self.unwrap(call, LIST(DYN)), LIST(DYN)
 
         if name in self.funcs:
             return self._call_function(node, env, args, self.funcs[name])
@@ -2316,11 +2743,180 @@ class CodeGen:
             return self.unwrap(guarded, fi.ret), fi.ret
         return native_call, fi.ret
 
+    def _builtin_module_call(
+        self, module: str, attr: str, node: ast.Call, env: dict[str, Ty]
+    ) -> Optional[tuple[str, Ty]]:
+        """Lower ``math``/``random``/``json`` calls to native C functions."""
+        args = [self.expr(arg, env) for arg in node.args]
+
+        def float_arg(index: int) -> str:
+            code, ty = args[index]
+            return self.coerce(code, ty, FLOAT)
+
+        def int_arg(index: int) -> str:
+            code, ty = args[index]
+            return self.coerce(code, ty, INT)
+
+        if module == "math":
+            if attr in MATH_UNARY_FLOAT and len(args) == 1:
+                return f"{MATH_UNARY_FLOAT[attr]}({float_arg(0)})", FLOAT
+            if attr in MATH_BINARY_FLOAT and len(args) == 2:
+                return (
+                    f"{MATH_BINARY_FLOAT[attr]}({float_arg(0)}, {float_arg(1)})",
+                    FLOAT,
+                )
+            if attr == "ceil" and len(args) == 1:
+                return f"((int64_t)k_math_ceil({float_arg(0)}))", INT
+            if attr == "floor" and len(args) == 1:
+                return f"((int64_t)k_floor_f64({float_arg(0)}))", INT
+            if attr == "trunc" and len(args) == 1:
+                return f"((int64_t)k_math_trunc({float_arg(0)}))", INT
+            if attr in MATH_INT_FUNCS and len(args) == 1:
+                return f"{MATH_INT_FUNCS[attr]}({int_arg(0)})", INT
+            if attr in MATH_INT_BINARY and len(args) == 2:
+                return (
+                    f"{MATH_INT_BINARY[attr]}({int_arg(0)}, {int_arg(1)})",
+                    INT,
+                )
+            if attr in ("isnan", "isinf", "isfinite") and len(args) == 1:
+                return f"k_math_{attr}({float_arg(0)})", BOOL
+            return None
+
+        if module == "random":
+            if attr == "random" and not args:
+                return "k_random_random()", FLOAT
+            if attr == "seed" and len(args) == 1:
+                return (
+                    f"(k_random_seed((uint64_t){int_arg(0)}), k_none())",
+                    NONE,
+                )
+            if attr == "randint" and len(args) == 2:
+                return f"k_random_randint({int_arg(0)}, {int_arg(1)})", INT
+            if attr == "randrange" and 1 <= len(args) <= 3:
+                if len(args) == 1:
+                    call = f"k_random_randrange(0, {int_arg(0)}, 1)"
+                elif len(args) == 2:
+                    call = f"k_random_randrange({int_arg(0)}, {int_arg(1)}, 1)"
+                else:
+                    call = (
+                        f"k_random_randrange({int_arg(0)}, {int_arg(1)}, "
+                        f"{int_arg(2)})"
+                    )
+                return call, INT
+            if attr == "choice" and len(args) == 1:
+                code, ty = args[0]
+                return f"k_random_choice({self.wrap(code, ty)})", DYN
+            if attr == "shuffle" and len(args) == 1:
+                code, ty = args[0]
+                if ty.kind in ("list", "range"):
+                    sequence = code
+                else:
+                    sequence = f"k_as_list({self.wrap(code, ty)})"
+                return f"(k_random_shuffle({sequence}), k_none())", NONE
+            if attr == "uniform" and len(args) == 2:
+                return (
+                    f"k_random_uniform({float_arg(0)}, {float_arg(1)})",
+                    FLOAT,
+                )
+            if attr == "gauss" and len(args) == 2:
+                return f"k_random_gauss({float_arg(0)}, {float_arg(1)})", FLOAT
+            return None
+
+        if module == "json":
+            if attr == "dumps" and len(args) == 1:
+                code, ty = args[0]
+                return f"k_json_dumps({self.wrap(code, ty)})", STR
+            if attr == "loads" and len(args) == 1:
+                code, ty = args[0]
+                return f"k_json_loads({self.coerce(code, ty, STR)})", DYN
+            return None
+
+        return None
+
+    def _typed_method_call(
+        self, obj: str, obj_ty: Ty, method: str, node: ast.Call, env: dict[str, Ty]
+    ) -> Optional[tuple[str, Ty]]:
+        """Native built-in method dispatch for typed list/dict/str receivers."""
+        if any(isinstance(arg, ast.Starred) for arg in node.args):
+            return None
+        if any(keyword.arg is None for keyword in node.keywords):
+            return None
+        args = [self.expr(arg, env) for arg in node.args]
+        kwargs = "k_dict_new()"
+        if node.keywords:
+            kwargs_temp = self.tmp()
+            self.line(self.current_indent, f"KDict *{kwargs_temp} = k_dict_new();")
+            for keyword in node.keywords:
+                code, ty = self.expr(keyword.value, env)
+                self.line(
+                    self.current_indent,
+                    f"k_dict_set({kwargs_temp}, "
+                    f"k_from_str(k_str_new({c_string(keyword.arg or '')})), "
+                    f"{self.wrap(code, ty)});",
+                )
+            kwargs = kwargs_temp
+        argc, array = self._pack_args(args)
+        table = {
+            "list": "k_builtin_list_method",
+            "dict": "k_builtin_dict_method",
+            "str": "k_builtin_str_method",
+        }
+        call = (
+            f"{table[obj_ty.kind]}({obj}, {c_string(method)}, {argc}, "
+            f"{array}, {kwargs})"
+        )
+
+        if obj_ty.kind == "list":
+            elem = obj_ty.elem or DYN
+            if method in ("append", "extend", "insert", "remove", "reverse", "sort", "clear"):
+                return f"({call}, k_none())", NONE
+            if method == "pop":
+                return self.unwrap(call, elem), elem
+            if method in ("index", "count"):
+                return self.unwrap(call, INT), INT
+            if method == "copy":
+                return self.unwrap(call, LIST(elem)), LIST(elem)
+        elif obj_ty.kind == "str":
+            if method in (
+                "upper", "lower", "capitalize", "strip", "lstrip", "rstrip",
+                "join", "replace", "zfill",
+            ):
+                return self.unwrap(call, STR), STR
+            if method in ("split", "rsplit", "splitlines"):
+                return self.unwrap(call, LIST(STR)), LIST(STR)
+            if method in ("startswith", "endswith", "isdigit", "isalpha",
+                          "isalnum", "isspace", "isupper", "islower"):
+                return f"k_truthy({call})", BOOL
+            if method in ("find", "rfind", "index", "rindex", "count"):
+                return self.unwrap(call, INT), INT
+        else:
+            elem = obj_ty.elem or DYN
+            if method in ("clear", "update"):
+                return f"({call}, k_none())", NONE
+            if method in ("keys", "values"):
+                return self.unwrap(call, LIST(DYN)), LIST(DYN)
+            if method == "items":
+                return self.unwrap(call, LIST(DYN)), LIST(DYN)
+            if method == "copy":
+                return self.unwrap(call, DICT), DICT
+            if method in ("get", "setdefault", "pop"):
+                return self.unwrap(call, elem), elem
+        return None
+
     def method_call(self, node: ast.Call, env: dict[str, Ty]) -> tuple[str, Ty]:
         """Lower ``obj.method(...)`` into the dynamic method dispatcher."""
         if not isinstance(node.func, ast.Attribute):  # pragma: no cover - guarded by call()
             return "k_none()", DYN
+        module = self._builtin_module_of(node.func.value)
+        if module is not None:
+            direct = self._builtin_module_call(module, node.func.attr, node, env)
+            if direct is not None:
+                return direct
         obj, obj_ty = self.expr(node.func.value, env)
+        if obj_ty.kind in ("list", "dict", "str"):
+            direct = self._typed_method_call(obj, obj_ty, node.func.attr, node, env)
+            if direct is not None:
+                return direct
         is_module = obj_ty.kind == "module" or (
             isinstance(node.func.value, ast.Name)
             and self._c_var(node.func.value.id) in self._module_vars
@@ -2337,6 +2933,15 @@ class CodeGen:
             self.wrap(obj, obj_ty), node.func.attr, node, env
         )
         return call, DYN
+
+    def _pack_args(self, items: list[tuple[str, Ty]]) -> tuple[int, str]:
+        """Emit a temporary ``KValue[]`` for runtime variadic helpers."""
+        if not items:
+            return 0, "(KValue *)0"
+        array = self.tmp()
+        values = ", ".join(self.wrap(code, ty) for code, ty in items)
+        self.line(self.current_indent, f"KValue {array}[] = {{{values}}};")
+        return len(items), array
 
     def _dynamic_args(self, node: ast.Call, env: dict[str, Ty]) -> tuple[str, str]:
         """Build boxed KList/KDict argument containers for a dynamic call."""
@@ -2406,6 +3011,17 @@ class CodeGen:
             code, ty = self.expr(node.value, env)
             for target in node.targets:
                 if isinstance(target, ast.Name):
+                    if self._in_global(target.id):
+                        self.line(
+                            indent,
+                            f"k_global_set({c_string(target.id)}, {self.wrap(code, ty)});",
+                        )
+                        env[target.id] = DYN
+                        continue
+                    if self._in_nonlocal(target.id) or self._in_scope(target.id):
+                        self._scope_set(target.id, code, ty, indent)
+                        env[target.id] = DYN
+                        continue
                     if self.gen_ctx and target.id in self.gen_ctx["names"]:
                         self._gen_set(target.id, code, ty, indent)
                         env[target.id] = DYN
@@ -2454,6 +3070,17 @@ class CodeGen:
             )
             if self.gen_ctx and node.target.id in self.gen_ctx["names"]:
                 self._gen_set(node.target.id, code, ty, indent)
+                env[node.target.id] = DYN
+                return
+            if self._in_global(node.target.id):
+                self.line(
+                    indent,
+                    f"k_global_set({c_string(node.target.id)}, {self.wrap(code, ty)});",
+                )
+                env[node.target.id] = DYN
+                return
+            if self._in_nonlocal(node.target.id) or self._in_scope(node.target.id):
+                self._scope_set(node.target.id, code, ty, indent)
                 env[node.target.id] = DYN
                 return
             name = self._c_var(node.target.id)
@@ -2535,6 +3162,24 @@ class CodeGen:
         if isinstance(node, ast.Pass):
             return
 
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            # Declarations only affect name resolution, which was pre-scanned.
+            return
+
+        if isinstance(node, ast.Assert):
+            cond, cond_ty = self.expr(node.test, env)
+            self.line(indent, f"if (!({self.as_cond(cond, cond_ty)})) {{")
+            if node.msg is None:
+                self.line(indent + 1, 'k_raise("AssertionError", "");')
+            else:
+                message, message_ty = self.expr(node.msg, env)
+                self.line(
+                    indent + 1,
+                    f"k_raise_value(\"AssertionError\", {self.wrap(message, message_ty)});",
+                )
+            self.line(indent, "}")
+            return
+
         if isinstance(node, ast.Break):
             self._run_finally(indent, env)
             self._check_exc(indent)
@@ -2551,7 +3196,7 @@ class CodeGen:
             for alias in node.names:
                 root = alias.name.split(".")[0]
                 resolved = alias.name in self.modules or root in self.modules
-                if not resolved:
+                if not resolved and root not in BUILTIN_MODULES:
                     self.warn(node, "imports yield dynamic module objects, not Python modules")
                 binding = alias.asname or root
                 module = alias.name if alias.asname else root
@@ -2568,6 +3213,24 @@ class CodeGen:
 
         if isinstance(node, ast.ImportFrom):
             module = node.module or ""
+            if module in BUILTIN_MODULES:
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    binding = alias.asname or alias.name
+                    cname = self._c_var(binding)
+                    if module == "math" and alias.name in MATH_CONSTANTS:
+                        self.line(
+                            indent,
+                            f"double {cname} = {MATH_CONSTANTS[alias.name]};",
+                        )
+                        self.declared[cname] = FLOAT
+                        env[binding] = FLOAT
+                        continue
+                    self.declared[cname] = DYN
+                    env[binding] = DYN
+                    self._builtin_aliases[binding] = (module, alias.name)
+                return
             info = self.modules.get(module)
             if info is None:
                 self.warn(node, "from-imports yield dynamic values, not Python objects")
@@ -2616,29 +3279,38 @@ class CodeGen:
                 return  # top-level functions are emitted separately
             self.current_indent = indent
             var = self.tmp()
-            closure_items: list[str] = []
-            for free in fi.free_vars:
-                fake = ast.copy_location(
-                    ast.Name(id=free, ctx=ast.Load()), node
-                )
-                code, ty = self.expr(fake, env)
-                closure_items += [
-                    f"k_from_str(k_str_new({c_string(free)}))",
-                    self.wrap(code, ty),
-                ]
-            closure_temp = self.tmp()
-            self.line(indent, f"KDict *{closure_temp} = k_dict_new();")
-            for index in range(0, len(closure_items), 2):
+            if self._function_nonlocals.get(fi.name) and self._scope_var is not None:
+                # A nested function that rebinds `nonlocal` names must share the
+                # enclosing scope dict so mutations are visible to both sides.
                 self.line(
                     indent,
-                    f"k_dict_set({closure_temp}, {closure_items[index]}, "
-                    f"{closure_items[index + 1]});",
+                    f"KValue {var} = k_function_new({self._c_name(fi.name)}__value, "
+                    f"k_from_dict({self._scope_var}), {c_string(node.name)});",
                 )
-            self.line(
-                indent,
-                f"KValue {var} = k_function_new({self._c_name(fi.name)}__value, "
-                f"k_from_dict({closure_temp}), {c_string(node.name)});",
-            )
+            else:
+                closure_items: list[str] = []
+                for free in fi.free_vars:
+                    fake = ast.copy_location(
+                        ast.Name(id=free, ctx=ast.Load()), node
+                    )
+                    code, ty = self.expr(fake, env)
+                    closure_items += [
+                        f"k_from_str(k_str_new({c_string(free)}))",
+                        self.wrap(code, ty),
+                    ]
+                closure_temp = self.tmp()
+                self.line(indent, f"KDict *{closure_temp} = k_dict_new();")
+                for index in range(0, len(closure_items), 2):
+                    self.line(
+                        indent,
+                        f"k_dict_set({closure_temp}, {closure_items[index]}, "
+                        f"{closure_items[index + 1]});",
+                    )
+                self.line(
+                    indent,
+                    f"KValue {var} = k_function_new({self._c_name(fi.name)}__value, "
+                    f"k_from_dict({closure_temp}), {c_string(node.name)});",
+                )
             self.declared[var] = DYN
             self._aliases[node.name] = var
             self.declared[self._c_var(node.name)] = DYN

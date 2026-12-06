@@ -80,6 +80,7 @@ struct KDict {
     KEntry *entries;
     int64_t len;
     int64_t cap;
+    KList *order;
 };
 
 struct KObject {
@@ -284,6 +285,93 @@ static inline int64_t k_list_len(KList *list) { return list->len; }
 KList *k_list_concat(KList *a, KList *b);
 KList *k_range(int n, ...);
 int64_t k_len_dyn(KValue v);
+KList *k_iterable_list(KValue value);
+void k_list_sort(KList *list, bool reverse);
+void k_list_reverse(KList *list);
+KValue k_list_pop(KList *list, int argc, KValue *argv);
+void k_list_insert(KList *list, int64_t index, KValue value);
+bool k_list_remove(KList *list, KValue value);
+int64_t k_list_index(KList *list, KValue value);
+int64_t k_list_count(KList *list, KValue value);
+
+/* slicing */
+KList *k_list_slice(KList *list, int64_t start, int64_t stop, int64_t step,
+                    bool has_start, bool has_stop, bool has_step);
+KStr *k_str_slice(KStr *string, int64_t start, int64_t stop, int64_t step,
+                  bool has_start, bool has_stop, bool has_step);
+KValue k_slice_dyn(KValue value, int64_t start, int64_t stop, int64_t step,
+                   bool has_start, bool has_stop, bool has_step);
+KValue k_getitem(KValue container, KValue index);
+
+/* built-in methods */
+KValue k_builtin_method(KValue self, const char *name, int argc, KValue *argv, KDict *kwargs);
+KValue k_builtin_list_method(KList *list, const char *name, int argc, KValue *argv, KDict *kwargs);
+KValue k_builtin_dict_method(KDict *dict, const char *name, int argc, KValue *argv, KDict *kwargs);
+KValue k_builtin_str_method(KStr *string, const char *name, int argc, KValue *argv, KDict *kwargs);
+
+/* builtin functions */
+KValue k_abs(KValue value);
+KValue k_builtin_min(int argc, KValue *argv);
+KValue k_builtin_max(int argc, KValue *argv);
+KValue k_builtin_sum(KValue iterable, KValue start);
+int64_t k_sum_int_list(KList *list);
+double k_sum_float_list(KList *list);
+KValue k_builtin_sorted(KValue iterable, bool reverse);
+KValue k_builtin_reversed(KValue iterable);
+KValue k_builtin_enumerate(KValue iterable, int64_t start);
+KValue k_builtin_zip(int argc, KValue *argv);
+KValue k_builtin_any(KValue iterable, bool want_all);
+KValue k_builtin_round(KValue value, int argc, KValue *argv);
+KValue k_builtin_divmod(KValue a, KValue b);
+KValue k_builtin_chr(int64_t code);
+int64_t k_builtin_ord(KStr *string);
+KValue k_builtin_repr(KValue value);
+KValue k_builtin_map(KValue fn, KValue iterable);
+KValue k_builtin_filter(KValue fn, KValue iterable);
+
+/* native math module */
+double k_math_fabs(double x);
+double k_math_sqrt(double x);
+double k_math_ceil(double x);
+double k_math_trunc(double x);
+double k_math_exp(double x);
+double k_math_log(double x);
+double k_math_log2(double x);
+double k_math_log10(double x);
+double k_math_sin(double x);
+double k_math_cos(double x);
+double k_math_tan(double x);
+double k_math_atan(double x);
+double k_math_atan2(double y, double x);
+double k_math_asin(double x);
+double k_math_acos(double x);
+double k_math_hypot(double x, double y);
+double k_math_degrees(double x);
+double k_math_radians(double x);
+double k_math_copysign(double x, double y);
+bool k_math_isnan(double x);
+bool k_math_isinf(double x);
+bool k_math_isfinite(double x);
+int64_t k_math_gcd(int64_t a, int64_t b);
+int64_t k_math_lcm(int64_t a, int64_t b);
+int64_t k_math_factorial(int64_t n);
+int64_t k_math_isqrt(int64_t n);
+int64_t k_math_comb(int64_t n, int64_t k);
+int64_t k_math_perm(int64_t n, int64_t k);
+
+/* native random module */
+void k_random_seed(uint64_t seed);
+double k_random_random(void);
+int64_t k_random_randint(int64_t a, int64_t b);
+int64_t k_random_randrange(int64_t start, int64_t stop, int64_t step);
+KValue k_random_choice(KValue sequence);
+void k_random_shuffle(KList *list);
+double k_random_uniform(double a, double b);
+double k_random_gauss(double mu, double sigma);
+
+/* native json module */
+KStr *k_json_dumps(KValue value);
+KValue k_json_loads(KStr *text);
 
 /* dictionaries */
 KDict *k_dict_new(void);
@@ -336,6 +424,8 @@ static inline KValue k_arg(int argc, KValue *argv, int index) {
 KValue k_module_new(const char *name);
 void k_module_set_attr(KValue module, const char *name, KValue value);
 KValue k_module_attr(KValue module, const char *name);
+void k_global_set(const char *name, KValue value);
+KValue k_global_get(const char *name);
 
 /* printing */
 void k_print(KValue v);

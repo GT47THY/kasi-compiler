@@ -10,7 +10,7 @@ The generated program does not embed Python or link against CPython.
 It is built for the kind of code where you want native speed without rewriting
 everything in C or sprinkling type hints over the whole file.
 
-- Current release: **0.3.0**
+- Current release: **0.4.0**
 - PyPI: <https://pypi.org/project/kasi-compiler/>
 - GitHub: <https://github.com/GT47THY/kasi-compiler>
 
@@ -253,6 +253,39 @@ is supported on the native path: constants, names, arithmetic, comparisons,
 `in`/`not in`, user functions, recursion, keyword arguments, `*args`, `**kwargs`,
 and `break`/`continue`.
 
+### Built-in methods and stdlib modules
+
+Common `list`, `dict`, and `str` methods are dispatched natively, without going
+through the dynamic runtime: `append`, `extend`, `insert`, `pop`, `remove`,
+`index`, `count`, `sort`, `reverse`, `clear`, and `copy`; `get`, `keys`,
+`values`, `items`, `setdefault`, `update`, `pop`, and `popitem`; and `upper`,
+`lower`, `strip`, `split`, `join`, `replace`, `startswith`, `find`, `count`,
+`isdigit`, and friends. Dicts keep insertion order.
+
+Slicing and negative indexing work on lists and strings, including steps that
+run backwards:
+
+```python
+xs = [1, 2, 3, 4, 5]
+print(xs[1:4], xs[::-1], xs[-1])
+print('abcdef'[1:5], 'abcdef'[::-2])
+```
+
+The native builtin set includes `abs`, `min`, `max`, `sum`, `sorted`,
+`enumerate`, `zip`, `any`, `all`, `round`, `reversed`, `map`, `filter`,
+`divmod`, `chr`, `ord`, and `repr`. `math`, `random`, and `json` are not dynamic
+stubs: importing them lowers calls to C helpers in the runtime.
+
+```python
+import math, json
+print(math.floor(3.9), math.gcd(12, 18))
+print(json.loads(json.dumps({'a': [1, 2]}))['a'][1])
+```
+
+`global`, `nonlocal`, `assert`, and the walrus operator (`:=`) are handled on
+the native path too. Rebinding a `nonlocal` uses a shared scope dict, so the
+enclosing function and the closure see the same value.
+
 ### Exceptions and context managers
 
 `try`/`except`/`else`/`finally`, `raise`, bare re-raise, `except E as e`, tuple
@@ -312,8 +345,9 @@ submodule is reachable as `pkg.child`. Namespace-style parent packages are
 created automatically.
 
 There are a few limits here. Module-level side effects are not emitted,
-`from ... import *` is unsupported, and unknown modules such as `math` become
-dynamic stub module objects with a warning. If you need a real C function
+`from ... import *` is unsupported, and unknown modules become dynamic stub
+module objects with a warning. `math`, `random`, and `json` are the exception:
+they are implemented natively by the runtime. If you need a real C function
 instead, use `@kasi.native`.
 
 ### Generators and coroutines
@@ -360,7 +394,8 @@ print(run(total(4)))
 
 - **Generator expressions** — `(x for x in ...)` still becomes a dynamic value
   with a warning. Use a generator function or a list comprehension instead.
-- **Unknown stdlib modules** — these become dynamic stubs and produce a warning.
+- **Unknown stdlib modules** — anything outside `math`, `random`, and `json`
+  becomes a dynamic stub and produces a warning.
 - **`from ... import *`** — not supported; it is skipped with a warning.
 - **Module side effects** — imported modules only contribute their exported
   definitions. Top-level statements in an imported module are not executed.
@@ -406,14 +441,14 @@ These are the main reasons the native path is quick:
 
 `python -m kasi bench` reports both end-to-end speed and a compute-only estimate
 that subtracts measured empty-process startup. On short programs, startup is the
-floor: roughly 16 ms for KASI and 80–100 ms for CPython on the development
+floor: roughly 35–45 ms for KASI and 130–160 ms for CPython on the development
 machine.
 
 | Example | CPython | KASI | Speedup |
 | --- | --- | --- | --- |
-| `fib.py` | ~359 ms | ~15 ms | ~25× end-to-end |
-| `loop.py` (20M iterations) | ~4.40 s | ~15 ms | ~288× end-to-end |
-| `lists.py` | ~76 ms | ~17 ms | startup/I/O-bound; ~4.4× end-to-end |
+| `fib.py` | ~600 ms | ~35 ms | ~18× end-to-end |
+| `loop.py` (20M iterations) | ~5.2 s | ~33 ms | ~157× end-to-end |
+| `lists.py` | ~126 ms | ~40 ms | startup/I/O-bound; ~3× end-to-end |
 
 These numbers come from `python -m kasi bench` on the development machine. They
 will vary with hardware, and Windows Application Control can occasionally block
@@ -455,6 +490,17 @@ On machines where Application Control or Device Guard blocks newly built `.exe`
 files, the execution tests skip automatically. The compile-only tests still
 verify the full native link. Set `KASI_SKIP_NATIVE_RUN=1` to force that
 behaviour.
+
+The suite includes a differential harness that compiles small programs, runs the
+native binary, and compares stdout with CPython:
+
+```bash
+python tools/differential.py
+python tools/differential.py --filter slicing
+```
+
+The same cases run under pytest. CI exercises Python 3.11 through 3.14 on Linux,
+macOS, and Windows.
 
 The wheel is self-contained: the C runtime sources ship inside it, and compiled
 programs do not need a Python interpreter.

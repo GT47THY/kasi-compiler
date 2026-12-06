@@ -10,6 +10,7 @@
 /*.dll
 __pycache__/
 .pytest_cache/
+.tmp_run/
 .venv/
 venv/
 *.pyc

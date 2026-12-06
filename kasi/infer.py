@@ -100,6 +100,7 @@ class Inferencer:
         self.module_aliases: dict[str, str] = {}
         self.module_submodules: dict[str, dict[str, str]] = {}
         self.module_values: set[str] = set()
+        self.builtin_aliases: dict[str, str] = {}
         self.warnings: list[str] = []
         self._warned: set[tuple[int, str]] = set()
         self.expr_infos: dict[int, ExprInfo] = {}
@@ -204,7 +205,10 @@ class Inferencer:
         builtins = {
             "print", "len", "range", "int", "float", "str", "bool", "list", "dict",
             "isinstance", "issubclass", "super", "object", "True", "False", "None",
-            "abs", "min", "max", "sum", "sorted", "enumerate", "zip", "open",
+            "iter", "next", "run",
+            "abs", "min", "max", "sum", "sorted", "enumerate", "zip", "any", "all",
+            "round", "reversed", "map", "filter", "divmod", "chr", "ord", "repr",
+            "open",
         }
         globals_ = {
             name for name in self.funcs
@@ -260,6 +264,8 @@ class Inferencer:
 
     def _module_attr_target(self, node: ast.Attribute) -> Optional[str]:
         module = self._module_path(node.value)
+        if module in ("math", "random", "json"):
+            return module
         if module and node.attr in self.module_attrs.get(module, set()):
             return module
         return None
@@ -525,6 +531,12 @@ class Inferencer:
                 self.infer_expr(child, env)
             return DYN
 
+        if isinstance(node, ast.NamedExpr):
+            ty = self.infer_expr(node.value, env)
+            if isinstance(node.target, ast.Name):
+                env[node.target.id] = ty
+            return ty
+
         if isinstance(node, ast.Tuple):
             self.warn(node, "tuples use the dynamic fallback")
             return DYN
@@ -604,6 +616,8 @@ class Inferencer:
             return DYN
         if name in self.module_values:
             return DYN
+        if name in self.builtin_aliases:
+            return DYN
         if name == "print":
             return NONE
         if name == "len":
@@ -626,9 +640,45 @@ class Inferencer:
             return GEN
         if name in ("next", "run"):
             return DYN
-        if name == "list":
+        if name == "abs":
             if node.args:
                 return self.infer_expr(node.args[0], env)
+            return DYN
+        if name in ("min", "max", "sum"):
+            if name == "sum" and len(node.args) > 1:
+                return unify(self.infer_expr(node.args[0], env), self.infer_expr(node.args[1], env))
+            if node.args:
+                arg = self.infer_expr(node.args[0], env)
+                if is_list(arg):
+                    return arg.elem or DYN
+                return arg
+            return DYN
+        if name in ("sorted", "reversed", "map", "filter"):
+            if node.args:
+                arg = self.infer_expr(node.args[0], env)
+                if is_list(arg):
+                    return LIST(arg.elem or DYN)
+            return LIST(DYN)
+        if name in ("enumerate", "zip"):
+            return LIST(DYN)
+        if name in ("any", "all"):
+            return BOOL
+        if name == "round":
+            return INT if len(node.args) <= 1 else FLOAT
+        if name == "divmod":
+            return LIST(DYN)
+        if name == "chr":
+            return STR
+        if name == "ord":
+            return INT
+        if name == "repr":
+            return STR
+        if name == "list":
+            if node.args:
+                arg = self.infer_expr(node.args[0], env)
+                if is_list(arg):
+                    return arg
+                return LIST(DYN)
             return LIST(DYN)
         if name == "dict":
             if node.args:
@@ -710,21 +760,23 @@ class Inferencer:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 resolved = alias.name in self.modules
-                if not resolved:
+                root = alias.name.split(".")[0]
+                if not resolved and root not in ("math", "random", "json"):
                     self.warn(node, "imports yield dynamic module objects, not Python modules")
                 if alias.asname:
                     binding, module = alias.asname, alias.name
                 else:
-                    binding, module = alias.name.split(".")[0], alias.name.split(".")[0]
-                if resolved:
+                    binding, module = root, root
+                if resolved or root in ("math", "random", "json"):
                     self.module_aliases[binding] = module
-                env[binding] = MODULE if resolved else OBJ
+                env[binding] = MODULE if (resolved or root in ("math", "random", "json")) else OBJ
             return
 
         if isinstance(node, ast.ImportFrom):
             module = node.module or ""
             resolved = module in self.modules
-            if not resolved:
+            builtin_module = module in ("math", "random", "json")
+            if not resolved and not builtin_module:
                 self.warn(node, "from-imports yield dynamic values, not Python objects")
             for alias in node.names:
                 binding = alias.asname or alias.name
@@ -734,6 +786,9 @@ class Inferencer:
                     env[binding] = MODULE
                 elif resolved:
                     self.module_values.add(binding)
+                    env[binding] = DYN
+                elif builtin_module:
+                    self.builtin_aliases[binding] = f"{module}:{alias.name}"
                     env[binding] = DYN
                 else:
                     env[binding] = DYN

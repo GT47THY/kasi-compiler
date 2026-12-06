@@ -178,7 +178,7 @@ def test_keyword_only_argument_with_default() -> None:
 
 def test_degraded_features_warn() -> None:
     source = (
-        "import math\n"
+        "import os\n"
         "try:\n    pass\nexcept Exception:\n    pass\n"
         "g = (i for i in range(3))\n"
     )
@@ -282,3 +282,105 @@ def test_compiled_output_matches_python(example: str, expected: str, tmp_path: P
 
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout == expected
+
+def test_builtin_methods_lower_to_native_dispatch() -> None:
+    source = (
+        "xs = [3, 1, 2]\n"
+        "xs.append(4)\n"
+        "xs.sort()\n"
+        "d = {'a': 1}\n"
+        "d.get('a')\n"
+        "text = ' Hi '\n"
+        "text.strip().lower()\n"
+    )
+    code, _ = generate(source)
+    assert "k_builtin_list_method(" in code
+    assert "k_builtin_dict_method(" in code
+    assert "k_builtin_str_method(" in code
+
+
+def test_new_builtins_lower_to_native_calls() -> None:
+    source = (
+        "xs = [1, 2, 3]\n"
+        "print(min(xs), max(xs), sum(xs), sorted(xs, reverse=True))\n"
+        "print(any(xs), all(xs), list(reversed(xs)))\n"
+        "print(abs(-1), round(2.6), divmod(7, 2), chr(65), ord('A'), repr('x'))\n"
+    )
+    code, _ = generate(source)
+    for helper in (
+        "k_builtin_min(",
+        "k_builtin_max(",
+        "k_sum_int_list(",
+        "k_builtin_sorted(",
+        "k_builtin_any(",
+        "k_builtin_reversed(",
+        "k_abs(",
+        "k_builtin_round(",
+        "k_builtin_divmod(",
+        "k_builtin_chr(",
+        "k_builtin_ord(",
+        "k_builtin_repr(",
+    ):
+        assert helper in code
+
+
+def test_slicing_lowers_to_native_calls() -> None:
+    source = (
+        "xs = [1, 2, 3, 4]\n"
+        "print(xs[1:3], xs[::-1], xs[-1])\n"
+        "print('abcd'[1:3], 'abcd'[::-1])\n"
+    )
+    code, _ = generate(source)
+    assert "k_list_slice(" in code
+    assert "k_str_slice(" in code
+
+
+def test_native_modules_resolve_without_dynamic_warnings() -> None:
+    source = (
+        "import math\n"
+        "from math import sqrt, pi\n"
+        "print(math.floor(3.9), round(sqrt(16)), round(pi, 2))\n"
+    )
+    code, inf = generate(source)
+    messages = "\n".join(inf.warnings)
+    assert "imports yield dynamic module objects" not in messages
+    assert "from-imports yield dynamic values" not in messages
+    assert "k_floor_f64(" in code
+    assert "k_math_sqrt(" in code
+
+
+def test_global_and_nonlocal_use_shared_state() -> None:
+    source = (
+        "count = 0\n"
+        "def bump():\n"
+        "    global count\n"
+        "    count += 1\n"
+        "\n"
+        "def outer():\n"
+        "    total = 0\n"
+        "    def add(n):\n"
+        "        nonlocal total\n"
+        "        total += n\n"
+        "        return total\n"
+        "    return add\n"
+    )
+    code, _ = generate(source)
+    assert "k_global_get(" in code
+    assert "k_global_set(" in code
+    assert "k_function_new(" in code
+
+
+def test_walrus_and_assert_lower_to_c() -> None:
+    source = (
+        "def f():\n"
+        "    return 3\n"
+        "\n"
+        "n = 0\n"
+        "assert n == 0\n"
+        "if (n := f()) == 3:\n"
+        "    assert n == 3, 'bad'\n"
+        "    print(n)\n"
+    )
+    code, _ = generate(source)
+    assert "k_raise_value(" in code
+    assert "k_raise(\"AssertionError\"" in code
